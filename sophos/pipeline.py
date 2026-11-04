@@ -57,6 +57,7 @@ from sophos.memory.profile import build_profile_block
 from sophos.message_store import MessageStore
 from sophos.messaging import MessageService
 from sophos.platform import ConversationKind, MessageEvent, PlatformAdapter, SendMessageRequest
+from sophos.tools.conversation_admin import CONVERSATION_ADMIN_TOOLS
 from sophos.tools.image_gen import IMAGE_GEN_TOOLS
 from sophos.tools.memory import MEMORY_TOOLS
 from sophos.tools.messaging import ALL_MESSAGING_TOOLS
@@ -309,7 +310,14 @@ def _get_registry() -> ToolRegistry:
     global _tool_registry
     if _tool_registry is None:
         _tool_registry = ToolRegistry()
-        for tool in ALL_MESSAGING_TOOLS + MEMORY_TOOLS + VISION_TOOLS + WEB_TOOLS + IMAGE_GEN_TOOLS:
+        for tool in (
+            ALL_MESSAGING_TOOLS
+            + CONVERSATION_ADMIN_TOOLS
+            + MEMORY_TOOLS
+            + VISION_TOOLS
+            + WEB_TOOLS
+            + IMAGE_GEN_TOOLS
+        ):
             _tool_registry.register(tool)
     return _tool_registry
 
@@ -349,7 +357,7 @@ async def _load_description_overrides() -> dict[str, str]:
 _RAW_TOOL_CALL_RE = re.compile(
     r"^(send_message|set_profile_self|set_profile_context|set_profile_user|write_memory|"
     r"search_memory|delete_memory|correct_image_description|"
-    r"query_messages|set_group_name|web_search|web_fetch|view_image|"
+    r"query_messages|rename_conversation|set_member_nickname|web_search|web_fetch|view_image|"
     r"generate_image|check_image_queue)\s*[\(\{]",
 )
 

@@ -219,74 +219,6 @@ class GetConversationTool(Tool):
         return result
 
 
-class ListConversationMembersTool(Tool):
-    group = "directory"
-    name = "list_conversation_members"
-    description = "列出当前或指定内部会话的成员，返回内部用户 ID"
-    required_capabilities = frozenset({Capability.MEMBER_LIST.value})
-    parameters = {
-        "type": "object",
-        "properties": {
-            "conversation_id": {"type": "integer", "description": "内部会话 ID；默认当前会话"}
-        },
-    }
-
-    async def execute(self, params: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
-        service: MessageService = context["message_service"]
-        conversation_id = int(params.get("conversation_id") or context["conversation_id"])
-        conversation = await service.platform_store.get_conversation(conversation_id)
-        if conversation is None:
-            return {"error": f"会话不存在: {conversation_id}"}
-        adapter = service.router.for_account(conversation.account_id, Capability.MEMBER_LIST)
-        method = getattr(adapter, "list_conversation_members", None)
-        if method is None:
-            return {"error": "当前适配器未实现成员目录能力"}
-        return {"conversation_id": conversation_id, "members": await method(conversation)}
-
-
-class ModerateMemberTool(Tool):
-    category = "output"
-    group = "moderation"
-    name = "moderate_member"
-    description = "在会话中移除、禁言或解除禁言内部用户"
-    required_capabilities = frozenset({Capability.MEMBER_MODERATE.value})
-    parameters = {
-        "type": "object",
-        "properties": {
-            "action": {"type": "string", "enum": ["kick", "ban", "unban"], "description": "管理动作"},
-            "user_id": {"type": "integer", "description": "目标内部用户 ID"},
-            "conversation_id": {"type": "integer", "description": "内部会话 ID；默认当前会话"},
-            "duration_seconds": {"type": "integer", "minimum": 0, "description": "禁言秒数，默认 1800"},
-            "reason": {"type": "string", "description": "管理原因；平台不支持时仅用于审计"},
-        },
-        "required": ["action", "user_id"],
-    }
-
-    async def execute(self, params: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
-        service: MessageService = context["message_service"]
-        conversation_id = int(params.get("conversation_id") or context["conversation_id"])
-        conversation = await service.platform_store.get_conversation(conversation_id)
-        if conversation is None:
-            return {"error": f"会话不存在: {conversation_id}"}
-        adapter = service.router.for_account(conversation.account_id, Capability.MEMBER_MODERATE)
-        method = getattr(adapter, "moderate_member", None)
-        if method is None:
-            return {"error": "当前适配器未实现成员管理能力"}
-        await method(
-            conversation,
-            user_id=int(params["user_id"]),
-            action=str(params["action"]),
-            duration_seconds=params.get("duration_seconds"),
-            reason=params.get("reason"),
-        )
-        return {
-            "status": "ok",
-            "conversation_id": conversation_id,
-            "user_id": int(params["user_id"]),
-            "action": str(params["action"]),
-        }
-
-
 ALL_MESSAGING_TOOLS: list[Tool] = [
     SendMessageTool(),
     FinishWithoutReplyTool(),
@@ -294,6 +226,4 @@ ALL_MESSAGING_TOOLS: list[Tool] = [
     QueryMessagesTool(),
     GetUserTool(),
     GetConversationTool(),
-    ListConversationMembersTool(),
-    ModerateMemberTool(),
 ]

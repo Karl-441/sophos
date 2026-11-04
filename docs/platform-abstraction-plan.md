@@ -76,13 +76,13 @@ Master（主人）用户：
 通用工具不按平台命名，而按语义和能力声明：
 
 - 消息：`send_message`、`recall_message`、`query_messages`。
-- 目录：`get_user`、`get_conversation`、`list_conversation_members`。
-- 管理：`moderate_member`。
+- 目录：`get_user`、`get_conversation`、`get_conversation_info`、`list_conversation_members`、`get_conversation_member`。
+- 管理：`kick_member`、`mute_member`、`set_member_nickname`、`set_member_title`、`set_member_role`、`rename_conversation`、`set_conversation_mute_all`、`post_announcement`、`set_message_pinned`、`leave_conversation`。读工具为 `input`（collector 可见），写工具为 `output`（actor 可见）。
 - 记忆和平台无关的输入工具保持独立。
 
 工具参数只接受内部 `message_id`、`conversation_id` 和 `user_id`。工具注册同时检查：
 
-1. adapter 的 capability，例如 `message.send`、`message.reply`、`message.mention`、`message.attachment`、`member.list`、`member.moderate`；
+1. adapter 的 capability，例如 `message.send`、`message.reply`、`message.mention`、`message.attachment`、`member.list`、`member.kick`、`member.nickname`、`conversation.rename`。每个管理工具只依赖一个 capability，对应 `ConversationAdmin` 协议中的一个方法，adapter 只需实现自己声明的那部分；
 2. 工具允许的 `conversation_kinds`；
 3. Sophos 权限系统的 scope 与用户授权。
 

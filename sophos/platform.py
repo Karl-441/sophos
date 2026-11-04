@@ -23,9 +23,19 @@ class Capability(StrEnum):
     MESSAGE_IMAGE = "message.image"
     MESSAGE_ATTACHMENT = "message.attachment"
     MESSAGE_RECALL = "message.recall"
+    MESSAGE_PIN = "message.pin"
     MEMBER_LIST = "member.list"
-    MEMBER_MODERATE = "member.moderate"
+    MEMBER_INFO = "member.info"
+    MEMBER_KICK = "member.kick"
+    MEMBER_MUTE = "member.mute"
+    MEMBER_NICKNAME = "member.nickname"
+    MEMBER_TITLE = "member.title"
+    MEMBER_ROLE = "member.role"
+    CONVERSATION_INFO = "conversation.info"
     CONVERSATION_RENAME = "conversation.rename"
+    CONVERSATION_MUTE_ALL = "conversation.mute_all"
+    CONVERSATION_ANNOUNCE = "conversation.announce"
+    CONVERSATION_LEAVE = "conversation.leave"
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,6 +132,77 @@ class PlatformAdapter(MessagingAdapter, Protocol):
         vision_provider: Any,
         on_first_token: Callable[[], Awaitable[None]] | None = None,
     ) -> str: ...
+
+
+class MemberRole(StrEnum):
+    OWNER = "owner"
+    ADMIN = "admin"
+    MEMBER = "member"
+
+
+@dataclass(frozen=True, slots=True)
+class MemberInfo:
+    user_id: int
+    display_name: str
+    role: MemberRole = MemberRole.MEMBER
+    nickname: str = ""
+    title: str = ""
+    joined_at: datetime | None = None
+    last_active_at: datetime | None = None
+    muted_until: datetime | None = None
+    extra: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class ConversationInfo:
+    conversation_id: int
+    display_name: str
+    member_count: int | None = None
+    max_member_count: int | None = None
+    extra: dict[str, Any] = field(default_factory=dict)
+
+
+@runtime_checkable
+class ConversationAdmin(Protocol):
+    """Optional conversation/member management surface.
+
+    Each method corresponds to one Capability; adapters implement only what they declare.
+    All IDs are Sophos internal IDs. Durations of 0 mean "lift".
+    """
+
+    async def get_conversation_info(self, conversation: ConversationRef) -> ConversationInfo: ...
+
+    async def list_conversation_members(self, conversation: ConversationRef) -> list[MemberInfo]: ...
+
+    async def get_member_info(self, conversation: ConversationRef, user_id: int) -> MemberInfo: ...
+
+    async def kick_member(
+        self, conversation: ConversationRef, user_id: int, *, block: bool = False, reason: str | None = None
+    ) -> None: ...
+
+    async def mute_member(
+        self, conversation: ConversationRef, user_id: int, *, duration_seconds: int, reason: str | None = None
+    ) -> None: ...
+
+    async def set_member_nickname(self, conversation: ConversationRef, user_id: int, nickname: str) -> None: ...
+
+    async def set_member_title(
+        self, conversation: ConversationRef, user_id: int, title: str, *, duration_seconds: int | None = None
+    ) -> None: ...
+
+    async def set_member_role(self, conversation: ConversationRef, user_id: int, role: MemberRole) -> None: ...
+
+    async def rename_conversation(self, conversation: ConversationRef, name: str) -> None: ...
+
+    async def set_conversation_mute_all(self, conversation: ConversationRef, enabled: bool) -> None: ...
+
+    async def post_announcement(self, conversation: ConversationRef, text: str) -> None: ...
+
+    async def set_message_pinned(
+        self, conversation: ConversationRef, external_message_id: str, pinned: bool
+    ) -> None: ...
+
+    async def leave_conversation(self, conversation: ConversationRef) -> None: ...
 
 
 class AdapterUnavailableError(RuntimeError):

@@ -103,6 +103,8 @@ _DEFAULT_COLLECTOR = """\
 - get_user：查询内部用户、已认证或已观察的平台身份和角色。
 - get_conversation：查询内部会话的类型、名称、父会话和适配器能力。
 - list_conversation_members：读取会话成员目录；仅在当前平台支持时可用。
+- get_conversation_member：查询某个成员的群名片、头衔、角色、入群和禁言状态。
+- get_conversation_info：从平台实时查询会话名称和成员数量。
 - search_memory：搜索长期记忆，返回相关记忆及其内部 ID。
 - web_search：搜索互联网并返回相关结果。
 - web_fetch：读取指定网页的正文。

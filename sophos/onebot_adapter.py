@@ -11,9 +11,12 @@ from sophos.platform import (
     AdapterSendRequest,
     AdapterSendResult,
     Capability,
+    ConversationInfo,
     ConversationKind,
     ConversationRef,
     IdentityRef,
+    MemberInfo,
+    MemberRole,
     MessageEvent,
 )
 from sophos.platform_store import PlatformStore
@@ -30,9 +33,19 @@ class OneBot11Adapter:
             Capability.MESSAGE_MENTION,
             Capability.MESSAGE_IMAGE,
             Capability.MESSAGE_RECALL,
+            Capability.MESSAGE_PIN,
             Capability.MEMBER_LIST,
-            Capability.MEMBER_MODERATE,
+            Capability.MEMBER_INFO,
+            Capability.MEMBER_KICK,
+            Capability.MEMBER_MUTE,
+            Capability.MEMBER_NICKNAME,
+            Capability.MEMBER_TITLE,
+            Capability.MEMBER_ROLE,
+            Capability.CONVERSATION_INFO,
             Capability.CONVERSATION_RENAME,
+            Capability.CONVERSATION_MUTE_ALL,
+            Capability.CONVERSATION_ANNOUNCE,
+            Capability.CONVERSATION_LEAVE,
         }
     )
 
@@ -299,63 +312,146 @@ class OneBot11Adapter:
         del conversation
         await self.api.call("delete_msg", {"message_id": self._coerce_id(external_message_id)})
 
-    async def list_conversation_members(self, conversation: ConversationRef) -> list[dict[str, Any]]:
-        if conversation.kind != ConversationKind.GROUP:
-            raise ValueError("OneBot member listing requires a group conversation")
-        rows = await self.api.call(
-            "get_group_member_list",
-            {"group_id": self._coerce_id(conversation.external_conversation_id)},
+    # ── ConversationAdmin ────────────────────────────────
+
+    async def get_conversation_info(self, conversation: ConversationRef) -> ConversationInfo:
+        data = await self.api.call("get_group_info", {"group_id": self._group_id(conversation), "no_cache": True})
+        return ConversationInfo(
+            conversation_id=conversation.conversation_id,
+            display_name=str(data.get("group_name") or conversation.display_name),
+            member_count=data.get("member_count"),
+            max_member_count=data.get("max_member_count"),
+            extra={key: data[key] for key in ("group_memo", "group_create_time") if data.get(key)},
         )
-        members: list[dict[str, Any]] = []
+
+    async def list_conversation_members(self, conversation: ConversationRef) -> list[MemberInfo]:
+        rows: Any = await self.api.call("get_group_member_list", {"group_id": self._group_id(conversation)})
+        members: list[MemberInfo] = []
         for row in rows if isinstance(rows, list) else rows.get("members", []):
-            external_user_id = str(row.get("user_id") or "")
-            if not external_user_id:
-                continue
-            display_name = str(row.get("card") or row.get("nickname") or "")
-            identity = await self.platform_store.resolve_identity(
-                platform="qq",
-                identity_namespace="global",
-                external_user_id=external_user_id,
-                display_name=display_name,
-                metadata={"nickname": row.get("nickname", ""), "card": row.get("card", "")},
-            )
-            members.append(
-                {
-                    "user_id": identity.user_id,
-                    "display_name": identity.display_name,
-                    "role": row.get("role", "member"),
-                }
-            )
+            member = await self._member_from_row(row)
+            if member is not None:
+                members.append(member)
         return members
 
-    async def moderate_member(
-        self,
-        conversation: ConversationRef,
-        *,
-        user_id: int,
-        action: str,
-        duration_seconds: int | None = None,
-        reason: str | None = None,
+    async def get_member_info(self, conversation: ConversationRef, user_id: int) -> MemberInfo:
+        row = await self.api.call(
+            "get_group_member_info",
+            {**await self._member_params(conversation, user_id), "no_cache": True},
+        )
+        member = await self._member_from_row(row)
+        if member is None:
+            raise ValueError(f"用户 {user_id} 不在该群中")
+        return member
+
+    async def kick_member(
+        self, conversation: ConversationRef, user_id: int, *, block: bool = False, reason: str | None = None
     ) -> None:
-        del reason  # OneBot 11 has no portable moderation reason field.
+        del reason  # OneBot 11 has no reason field.
+        await self.api.call(
+            "set_group_kick",
+            {**await self._member_params(conversation, user_id), "reject_add_request": block},
+        )
+
+    async def mute_member(
+        self, conversation: ConversationRef, user_id: int, *, duration_seconds: int, reason: str | None = None
+    ) -> None:
+        del reason
+        await self.api.call(
+            "set_group_ban",
+            {**await self._member_params(conversation, user_id), "duration": max(int(duration_seconds), 0)},
+        )
+
+    async def set_member_nickname(self, conversation: ConversationRef, user_id: int, nickname: str) -> None:
+        await self.api.call("set_group_card", {**await self._member_params(conversation, user_id), "card": nickname})
+
+    async def set_member_title(
+        self, conversation: ConversationRef, user_id: int, title: str, *, duration_seconds: int | None = None
+    ) -> None:
+        await self.api.call(
+            "set_group_special_title",
+            {
+                **await self._member_params(conversation, user_id),
+                "special_title": title,
+                "duration": -1 if duration_seconds is None else int(duration_seconds),
+            },
+        )
+
+    async def set_member_role(self, conversation: ConversationRef, user_id: int, role: MemberRole) -> None:
+        if role == MemberRole.OWNER:
+            raise ValueError("OneBot 11 不支持转让群主")
+        await self.api.call(
+            "set_group_admin",
+            {**await self._member_params(conversation, user_id), "enable": role == MemberRole.ADMIN},
+        )
+
+    async def rename_conversation(self, conversation: ConversationRef, name: str) -> None:
+        await self.api.call("set_group_name", {"group_id": self._group_id(conversation), "group_name": name})
+
+    async def set_conversation_mute_all(self, conversation: ConversationRef, enabled: bool) -> None:
+        await self.api.call("set_group_whole_ban", {"group_id": self._group_id(conversation), "enable": enabled})
+
+    async def post_announcement(self, conversation: ConversationRef, text: str) -> None:
+        # go-cqhttp / NapCat extension, not part of the OneBot 11 standard.
+        await self.api.call("_send_group_notice", {"group_id": self._group_id(conversation), "content": text})
+
+    async def set_message_pinned(
+        self, conversation: ConversationRef, external_message_id: str, pinned: bool
+    ) -> None:
+        # Essence messages: go-cqhttp / NapCat extension.
+        self._group_id(conversation)
+        action = "set_essence_msg" if pinned else "delete_essence_msg"
+        await self.api.call(action, {"message_id": self._coerce_id(external_message_id)})
+
+    async def leave_conversation(self, conversation: ConversationRef) -> None:
+        await self.api.call("set_group_leave", {"group_id": self._group_id(conversation), "is_dismiss": False})
+
+    def _group_id(self, conversation: ConversationRef) -> int | str:
         if conversation.kind != ConversationKind.GROUP:
-            raise ValueError("OneBot moderation requires a group conversation")
+            raise ValueError("OneBot 11 群管理操作仅适用于群聊会话")
+        return self._coerce_id(conversation.external_conversation_id)
+
+    async def _member_params(self, conversation: ConversationRef, user_id: int) -> dict[str, Any]:
+        group_id = self._group_id(conversation)
         identity = await self.platform_store.get_identity_for_account(user_id=user_id, account_id=self.account_id)
         if identity is None:
-            raise ValueError(f"user {user_id} has no QQ identity")
-        base = {
-            "group_id": self._coerce_id(conversation.external_conversation_id),
-            "user_id": self._coerce_id(identity.external_user_id),
-        }
-        if action == "kick":
-            await self.api.call("set_group_kick", base)
-        elif action in {"ban", "unban"}:
-            await self.api.call(
-                "set_group_ban",
-                {**base, "duration": 0 if action == "unban" else int(duration_seconds or 1800)},
-            )
-        else:
-            raise ValueError(f"unsupported moderation action: {action}")
+            raise ValueError(f"用户 {user_id} 没有 QQ 身份")
+        return {"group_id": group_id, "user_id": self._coerce_id(identity.external_user_id)}
+
+    async def _member_from_row(self, row: dict[str, Any]) -> MemberInfo | None:
+        external_user_id = str(row.get("user_id") or "")
+        if not external_user_id:
+            return None
+        nickname = str(row.get("nickname") or "")
+        card = str(row.get("card") or "")
+        identity = await self.platform_store.resolve_identity(
+            platform="qq",
+            identity_namespace="global",
+            external_user_id=external_user_id,
+            display_name=card or nickname,
+            metadata={"nickname": nickname, "card": card},
+        )
+        role = str(row.get("role") or "member")
+        return MemberInfo(
+            user_id=identity.user_id,
+            display_name=card or nickname or identity.display_name,
+            role=MemberRole(role) if role in MemberRole._value2member_map_ else MemberRole.MEMBER,
+            nickname=card,
+            title=str(row.get("title") or ""),
+            joined_at=self._timestamp(row.get("join_time")),
+            last_active_at=self._timestamp(row.get("last_sent_time")),
+            muted_until=self._timestamp(row.get("shut_up_timestamp")),
+            extra={key: row[key] for key in ("level",) if row.get(key)},
+        )
+
+    @staticmethod
+    def _timestamp(value: Any) -> datetime | None:
+        if not value:
+            return None
+        try:
+            return datetime.fromtimestamp(int(value), tz=UTC)
+        except (TypeError, ValueError, OverflowError):
+            return None
+
 
     async def _to_onebot_segments(self, segments: list[dict[str, Any]]) -> list[dict[str, Any]]:
         result: list[dict[str, Any]] = []

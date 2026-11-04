@@ -5,14 +5,14 @@
 
 import logging
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import asyncpg
 
 from sophos import permission, runtime_config, trigger
 from sophos.llm.provider_manager import ProviderManager
 from sophos.messaging import MessageService
-from sophos.platform import Capability, ConversationKind, SendMessageRequest
+from sophos.platform import Capability, ConversationAdmin, ConversationKind, MemberRole, SendMessageRequest
 
 logger = logging.getLogger(__name__)
 
@@ -947,14 +947,14 @@ async def _resolve_targets(
         conversation = await context.message_service.platform_store.get_conversation(context.conversation_id)
         if conversation is None or conversation.kind == ConversationKind.DIRECT:
             return f"{target} 仅限非私聊会话使用"
-        adapter = context.message_service.router.for_account(conversation.account_id, Capability.MEMBER_LIST)
-        list_members = getattr(adapter, "list_conversation_members", None)
-        if list_members is None:
-            return "当前平台不支持成员目录"
-        members = await list_members(conversation)
+        adapter = cast(
+            ConversationAdmin,
+            context.message_service.router.for_account(conversation.account_id, Capability.MEMBER_LIST),
+        )
+        members = await adapter.list_conversation_members(conversation)
         if target == "admins":
-            members = [member for member in members if member.get("role") in {"owner", "admin"}]
-        return [int(member["user_id"]) for member in members]
+            members = [member for member in members if member.role in {MemberRole.OWNER, MemberRole.ADMIN}]
+        return [member.user_id for member in members]
 
     # 逗号分隔的内部用户 ID
     ids: list[int] = []
