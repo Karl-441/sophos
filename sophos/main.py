@@ -63,28 +63,62 @@ async def ws_loop(
     provider_mgr: ProviderManager,
     memory_store: MemoryStore | None = None,
 ) -> None:
-    """连接 NapCat WebSocket 并持续监听消息。"""
+    """连接 OneBot 11 WebSocket（NapCat、SnowLuma 等）并持续监听消息。"""
     ws_url = settings.onebot_ws_url
     ws_token = settings.onebot_ws_token
     headers = {"Authorization": f"Bearer {ws_token}"} if ws_token else {}
 
+    async def setup_adapter(api: OneBotAPI, ws: aiohttp.ClientWebSocketResponse) -> OneBot11Adapter:
+        try:
+            login = await api.call("get_login_info")
+            version = await api.call("get_version_info")
+            adapter = await OneBot11Adapter.create(
+                api=api,
+                platform_store=platform_store,
+                self_external_id=str(login["user_id"]),
+                implementation=str(version.get("app_name") or "unknown"),
+                display_name=settings.bot_nickname or str(login.get("nickname") or ""),
+            )
+        except Exception:
+            logger.exception("OneBot adapter setup failed; reconnecting")
+            await ws.close()
+            raise
+        router.register(adapter)
+        logger.info(
+            "OneBot adapter ready: account=%s implementation=%s %s (binding %s)",
+            login["user_id"],
+            version.get("app_name"),
+            version.get("app_version", ""),
+            adapter.binding_id,
+        )
+        return adapter
+
+    async def dispatch_event(adapter_task: asyncio.Task[OneBot11Adapter], event: dict[str, Any]) -> None:
+        try:
+            adapter = await adapter_task
+        except Exception:
+            return  # setup failure is logged once and triggers a reconnect
+        await handle_event(
+            adapter,
+            event,
+            message_service,
+            store,
+            provider_mgr,
+            session,
+            memory_store=memory_store,
+        )
+
     async with aiohttp.ClientSession() as session:
         while True:
             api: OneBotAPI | None = None
-            adapter: OneBot11Adapter | None = None
+            adapter_task: asyncio.Task[OneBot11Adapter] | None = None
             try:
                 logger.info("Connecting to %s ...", ws_url)
                 async with session.ws_connect(ws_url, headers=headers) as ws:
                     logger.info("Connected!")
                     api = OneBotAPI(ws)
-                    if settings.bot_id:
-                        adapter = await OneBot11Adapter.create(
-                            api=api,
-                            platform_store=platform_store,
-                            self_external_id=str(settings.bot_id),
-                            display_name=settings.bot_nickname,
-                        )
-                        router.register(adapter)
+                    # Setup needs API responses, which only arrive through the read loop below.
+                    adapter_task = asyncio.create_task(setup_adapter(api, ws))
 
                     async for msg in ws:
                         if msg.type == aiohttp.WSMsgType.TEXT:
@@ -94,30 +128,8 @@ async def ws_loop(
                             # 分流：API 响应 → 填充 Future；事件 → 返回给我们处理
                             event = api.dispatch(data)
                             if event is not None:
-                                if adapter is None:
-                                    self_id = str(event.get("self_id") or settings.bot_id or "")
-                                    if not self_id:
-                                        logger.warning("Ignoring OneBot event without self_id")
-                                        continue
-                                    adapter = await OneBot11Adapter.create(
-                                        api=api,
-                                        platform_store=platform_store,
-                                        self_external_id=self_id,
-                                        display_name=settings.bot_nickname,
-                                    )
-                                    router.register(adapter)
                                 # 事件处理放到独立 Task，不阻塞 WS 读取循环
-                                asyncio.create_task(
-                                    handle_event(
-                                        adapter,
-                                        event,
-                                        message_service,
-                                        store,
-                                        provider_mgr,
-                                        session,
-                                        memory_store=memory_store,
-                                    )
-                                )
+                                asyncio.create_task(dispatch_event(adapter_task, event))
 
                         elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
                             logger.warning("WebSocket closed or error: %s", msg.data)
@@ -125,8 +137,11 @@ async def ws_loop(
             except (aiohttp.ClientError, ConnectionError, OSError) as e:
                 logger.warning("Connection failed: %s. Retrying in 5s...", e)
             finally:
-                if adapter is not None:
-                    router.unregister(adapter)
+                if adapter_task is not None:
+                    if adapter_task.done() and not adapter_task.cancelled() and adapter_task.exception() is None:
+                        router.unregister(adapter_task.result())
+                    else:
+                        adapter_task.cancel()
                 if api is not None:
                     api.cancel_all("connection closed")
 

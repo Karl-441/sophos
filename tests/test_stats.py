@@ -15,8 +15,6 @@ from sophos.api.middleware import auth_middleware
 from sophos.api.routes.stats import parse_window, routes
 from sophos.config import settings
 from sophos.db import _init_schema
-from sophos.migrate_resource_usage import migrate as migrate_resources
-from sophos.migrate_stats import migrate
 from sophos.trigger_engine import TriggerEngine
 
 
@@ -163,8 +161,8 @@ class StatsDatabaseTests(unittest.IsolatedAsyncioTestCase):
             "INSERT INTO platform_accounts (platform, external_account_id) VALUES ('qq','bot') RETURNING id"
         )
         self.binding = await self.pool.fetchval(
-            """INSERT INTO adapter_bindings (account_id,adapter_kind,name,external_id_namespace)
-               VALUES ($1,'onebot','test','test') RETURNING id""", account,
+            """INSERT INTO adapter_bindings (account_id,adapter_kind,name)
+               VALUES ($1,'onebot','test') RETURNING id""", account,
         )
         self.cid = await self.pool.fetchval(
             """INSERT INTO conversations (account_id,kind,external_conversation_id,display_name)
@@ -213,35 +211,6 @@ class StatsDatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             await self.pool.fetchval("SELECT status FROM trigger_events WHERE id=$1", event_id), "interrupted",
         )
-
-    async def test_v3_migration_preserves_messages(self):
-        mid = await self.pool.fetchval(
-            """INSERT INTO messages(adapter_binding_id,conversation_id,source,occurred_at)
-               VALUES($1,$2,'user',now()) RETURNING id""", self.binding, self.cid,
-        )
-        await self.pool.execute("DROP TABLE llm_usage, trigger_events, runtime_errors")
-        await self.pool.execute("DROP TABLE tool_usage")
-        await self.pool.execute("DROP INDEX IF EXISTS idx_messages_stats_time")
-        await self.pool.execute("UPDATE schema_meta SET version=3 WHERE singleton")
-        with patch.object(settings, "database_url", os.environ["STATS_TEST_DATABASE_URL"]):
-            await migrate()
-            await migrate_resources()
-        self.assertEqual(await self.pool.fetchval("SELECT version FROM schema_meta"), 5)
-        self.assertEqual(await self.pool.fetchval("SELECT id FROM messages WHERE id=$1", mid), mid)
-
-    async def test_v4_migration_preserves_model_usage(self):
-        await self.pool.execute(
-            """INSERT INTO llm_usage(slot,provider,model,duration_ms,success,total_tokens)
-               VALUES('actor','test','model',10,true,100)"""
-        )
-        await self.pool.execute("DROP TABLE tool_usage")
-        await self.pool.execute("UPDATE schema_meta SET version=4 WHERE singleton")
-        with patch.object(settings, "database_url", os.environ["STATS_TEST_DATABASE_URL"]):
-            await migrate_resources()
-            with self.assertRaises(RuntimeError):
-                await migrate_resources()
-        self.assertEqual(await self.pool.fetchval("SELECT sum(total_tokens) FROM llm_usage"), 100)
-        self.assertEqual(await self.pool.fetchval("SELECT version FROM schema_meta"), 5)
 
     async def test_tavily_units_filters_and_unknown_credits(self):
         await self.pool.execute(

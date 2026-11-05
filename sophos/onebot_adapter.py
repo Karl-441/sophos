@@ -71,8 +71,11 @@ class OneBot11Adapter:
         api: OneBotAPI,
         platform_store: PlatformStore,
         self_external_id: str,
+        implementation: str,
         display_name: str = "",
     ) -> OneBot11Adapter:
+        """``implementation`` names the binding: message IDs are only meaningful to the
+        OneBot implementation (NapCat, SnowLuma, ...) that issued them."""
         self_identity = await platform_store.resolve_identity(
             platform="qq",
             identity_namespace="global",
@@ -85,8 +88,7 @@ class OneBot11Adapter:
             identity_namespace="global",
             external_account_id=self_external_id,
             adapter_kind="onebot11",
-            binding_name="default",
-            external_id_namespace="onebot11:default",
+            binding_name=implementation,
             display_name=display_name,
         )
         return cls(
@@ -136,10 +138,22 @@ class OneBot11Adapter:
             display_name=display_name,
             metadata={"nickname": sender_data.get("nickname", ""), "card": sender_data.get("card", "")},
         )
+        # A group temp session is a direct conversation scoped under its source group;
+        # replying requires that group's ID.
+        parent_conversation_id = None
+        temp_group_id = sender_data.get("group_id") if event.get("sub_type") == "group" else None
+        if kind == ConversationKind.DIRECT and temp_group_id:
+            source_group = await self.platform_store.resolve_conversation(
+                account_id=self.account_id,
+                kind=ConversationKind.GROUP,
+                external_conversation_id=str(temp_group_id),
+            )
+            parent_conversation_id = source_group.conversation_id
         conversation = await self.platform_store.resolve_conversation(
             account_id=self.account_id,
             kind=kind,
             external_conversation_id=external_conversation_id,
+            parent_conversation_id=parent_conversation_id,
             display_name=conversation_name,
         )
         raw_segments = event.get("message") if isinstance(event.get("message"), list) else []
@@ -250,22 +264,16 @@ class OneBot11Adapter:
                     {
                         "type": "image",
                         "data": {
-                            key: data[key]
-                            for key in ("url", "file", "file_id", "summary")
-                            if data.get(key) is not None
+                            key: data[key] for key in ("url", "file", "file_id", "summary") if data.get(key) is not None
                         },
                     }
                 )
             elif segment_type == "face":
-                normalized.append(
-                    {"type": "emoji", "data": {"platform": "qq", "external_id": str(data.get("id", ""))}}
-                )
+                normalized.append({"type": "emoji", "data": {"platform": "qq", "external_id": str(data.get("id", ""))}})
             elif segment_type == "record":
                 normalized.append({"type": "audio", "data": dict(data)})
             elif segment_type == "forward":
-                normalized.append(
-                    {"type": "message_bundle", "data": {"external_id": str(data.get("id", ""))}}
-                )
+                normalized.append({"type": "message_bundle", "data": {"external_id": str(data.get("id", ""))}})
             elif segment_type in {"json", "xml"}:
                 normalized.append(
                     {"type": "rich_card", "data": {"format": segment_type, "payload": data.get("data", "")}}
@@ -296,6 +304,11 @@ class OneBot11Adapter:
             params.update(message_type="group", group_id=self._coerce_id(conversation.external_conversation_id))
         elif conversation.kind == ConversationKind.DIRECT:
             params.update(message_type="private", user_id=self._coerce_id(conversation.external_conversation_id))
+            if conversation.parent_conversation_id is not None:
+                source_group = await self.platform_store.get_conversation(conversation.parent_conversation_id)
+                if source_group is None:
+                    raise ValueError(f"temp session source group {conversation.parent_conversation_id} not found")
+                params["group_id"] = self._coerce_id(source_group.external_conversation_id)
         else:
             raise ValueError(f"OneBot 11 cannot send to {conversation.kind.value} conversations")
         result = await self.api.call("send_msg", params)
@@ -364,16 +377,10 @@ class OneBot11Adapter:
     async def set_member_nickname(self, conversation: ConversationRef, user_id: int, nickname: str) -> None:
         await self.api.call("set_group_card", {**await self._member_params(conversation, user_id), "card": nickname})
 
-    async def set_member_title(
-        self, conversation: ConversationRef, user_id: int, title: str, *, duration_seconds: int | None = None
-    ) -> None:
+    async def set_member_title(self, conversation: ConversationRef, user_id: int, title: str) -> None:
         await self.api.call(
             "set_group_special_title",
-            {
-                **await self._member_params(conversation, user_id),
-                "special_title": title,
-                "duration": -1 if duration_seconds is None else int(duration_seconds),
-            },
+            {**await self._member_params(conversation, user_id), "special_title": title},
         )
 
     async def set_member_role(self, conversation: ConversationRef, user_id: int, role: MemberRole) -> None:
@@ -394,9 +401,7 @@ class OneBot11Adapter:
         # go-cqhttp / NapCat extension, not part of the OneBot 11 standard.
         await self.api.call("_send_group_notice", {"group_id": self._group_id(conversation), "content": text})
 
-    async def set_message_pinned(
-        self, conversation: ConversationRef, external_message_id: str, pinned: bool
-    ) -> None:
+    async def set_message_pinned(self, conversation: ConversationRef, external_message_id: str, pinned: bool) -> None:
         # Essence messages: go-cqhttp / NapCat extension.
         self._group_id(conversation)
         action = "set_essence_msg" if pinned else "delete_essence_msg"
@@ -452,7 +457,6 @@ class OneBot11Adapter:
         except (TypeError, ValueError, OverflowError):
             return None
 
-
     async def _to_onebot_segments(self, segments: list[dict[str, Any]]) -> list[dict[str, Any]]:
         result: list[dict[str, Any]] = []
         for segment in segments:
@@ -461,9 +465,7 @@ class OneBot11Adapter:
             if segment_type == "text":
                 result.append({"type": "text", "data": {"text": str(data.get("text", ""))}})
             elif segment_type == "reply":
-                result.append(
-                    {"type": "reply", "data": {"id": self._coerce_id(str(data["external_message_id"]))}}
-                )
+                result.append({"type": "reply", "data": {"id": self._coerce_id(str(data["external_message_id"]))}})
             elif segment_type == "mention":
                 identity = await self.platform_store.get_identity_for_account(
                     user_id=int(data["user_id"]),

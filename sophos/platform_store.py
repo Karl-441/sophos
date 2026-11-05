@@ -107,7 +107,6 @@ class PlatformStore:
         external_account_id: str,
         adapter_kind: str,
         binding_name: str,
-        external_id_namespace: str,
         display_name: str = "",
     ) -> tuple[int, int]:
         async with self._pool.acquire() as conn, conn.transaction():
@@ -130,20 +129,15 @@ class PlatformStore:
             )
             binding_id = await conn.fetchval(
                 """
-                INSERT INTO adapter_bindings
-                    (account_id, adapter_kind, name, external_id_namespace)
-                VALUES ($1, $2, $3, $4)
-                ON CONFLICT (account_id, name)
-                DO UPDATE SET adapter_kind = EXCLUDED.adapter_kind,
-                              external_id_namespace = EXCLUDED.external_id_namespace,
-                              enabled = TRUE,
-                              updated_at = now()
+                INSERT INTO adapter_bindings (account_id, adapter_kind, name)
+                VALUES ($1, $2, $3)
+                ON CONFLICT (account_id, adapter_kind, name)
+                DO UPDATE SET enabled = TRUE, updated_at = now()
                 RETURNING id
                 """,
                 account_id,
                 adapter_kind,
                 binding_name,
-                external_id_namespace,
             )
             return account_id, binding_id
 

@@ -54,7 +54,7 @@ def get_pool() -> asyncpg.Pool:
 
 # ── Schema DDL ──────────────────────────────────────────────
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 _CREATE_SCHEMA_META_TABLE = """\
 CREATE TABLE schema_meta (
@@ -134,13 +134,11 @@ CREATE TABLE adapter_bindings (
     account_id            BIGINT          NOT NULL REFERENCES platform_accounts(id) ON DELETE RESTRICT,
     adapter_kind          VARCHAR(32)     NOT NULL,
     name                  TEXT            NOT NULL,
-    external_id_namespace TEXT            NOT NULL,
     enabled               BOOLEAN         NOT NULL DEFAULT TRUE,
     metadata              JSONB           NOT NULL DEFAULT '{}'::jsonb,
     created_at            TIMESTAMPTZ     NOT NULL DEFAULT now(),
     updated_at            TIMESTAMPTZ     NOT NULL DEFAULT now(),
-    UNIQUE (account_id, name),
-    UNIQUE (external_id_namespace)
+    UNIQUE (account_id, adapter_kind, name)
 );
 """
 

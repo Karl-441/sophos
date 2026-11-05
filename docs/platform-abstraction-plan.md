@@ -92,7 +92,7 @@ Master（主人）用户：
 
 新增 adapter 必须实现以下流程：
 
-1. 确保平台账号和 binding，声明稳定且不冲突的 `external_id_namespace`。
+1. 确保平台账号和 binding。binding 由 `(account_id, adapter_kind, name)` 唯一确定，`name` 必须标识外部消息 ID 的签发方：OneBot 11 使用协议端 `get_version_info.app_name`（如 NapCat、SnowLuma），因为各实现的 message_id 算法不同。更换协议端会得到新 binding：用户、会话和历史内容按 account 保留，旧消息不能再被引用、撤回或置顶。
 2. 将入站身份、会话、消息、mention、reply 和附件标准化为平台中立模型。
 3. 将内部发送请求转换为平台调用，并返回外部消息 ID。
 4. 根据实际支持情况声明 capability，不声明无法稳定实现的能力。

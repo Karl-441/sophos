@@ -10,25 +10,6 @@
 - 异常：模型请求、发送、工作流及流水线失败。首页合并同类异常，详情逐条查看；不保存上游错误响应体和凭据。
 - 模型 / 工具调用、Trigger 和异常记录保留 90 天。旧版未保存的历史用量和 Trigger 数据不会回填。
 
-## 部署已有 v4 数据库
-
-新空库直接初始化 v5。已有库必须先备份，停止机器人，用新代码显式迁移，再启动；启动时不自动迁移。
-
-```bash
-python -m sophos.migrate_resource_usage
-```
-
-服务器 Compose 部署，在项目目录执行（先完成数据库备份）：
-
-```bash
-docker compose -f compose.server.yml build sophos
-docker compose -f compose.server.yml stop sophos
-docker compose -f compose.server.yml run --rm --no-deps sophos python -m sophos.migrate_resource_usage
-docker compose -f compose.server.yml up -d sophos
-```
-
-迁移以事务新增 `tool_usage` 及索引，将 schema 版本从 4 更新到 5，保留原有模型用量及其它数据。仍在 v3 的数据库需先执行 `python -m sophos.migrate_stats` 升到 v4，再执行上述迁移。
-
 ## 测试
 
 ```bash

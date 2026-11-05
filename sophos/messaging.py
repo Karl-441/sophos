@@ -34,8 +34,13 @@ class MessageService:
             if locator is None:
                 raise ValueError(f"unknown or undelivered reply_to_message_id: {request.reply_to_message_id}")
             binding_id, reply_conversation_id, external_message_id = locator
-            if binding_id != adapter.binding_id or reply_conversation_id != conversation.conversation_id:
-                raise ValueError("reply target belongs to another adapter binding or conversation")
+            if reply_conversation_id != conversation.conversation_id:
+                raise ValueError("reply target belongs to another conversation")
+            if binding_id != adapter.binding_id:
+                raise ValueError(
+                    f"message {request.reply_to_message_id} was delivered through a previous protocol "
+                    "endpoint and cannot be quoted; send without reply_to_message_id"
+                )
             segments.append({"type": "reply", "data": {"external_message_id": external_message_id}})
         for user_id in request.mention_user_ids:
             self._require_optional_capability(adapter, Capability.MESSAGE_MENTION)
@@ -80,9 +85,7 @@ class MessageService:
         capabilities = getattr(adapter, "capabilities", frozenset())
         if capability not in capabilities:
             binding_id = getattr(adapter, "binding_id", "unknown")
-            raise CapabilityUnavailableError(
-                f"adapter binding {binding_id} does not support {capability.value}"
-            )
+            raise CapabilityUnavailableError(f"adapter binding {binding_id} does not support {capability.value}")
 
     async def recall_message(self, message_id: int) -> None:
         locator = await self.store.get_delivery_locator(message_id)
