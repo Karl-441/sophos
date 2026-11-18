@@ -9,8 +9,7 @@ from zoneinfo import ZoneInfo
 
 import asyncpg
 
-from sophos import runtime_config
-from sophos.llm.context import apply_schema, format_timestamp, get_display_name
+from sophos.llm.context import format_history_message
 from sophos.message_store import MessageStore
 from sophos.messaging import MessageService
 from sophos.platform import Capability, SendMessageRequest
@@ -137,28 +136,12 @@ class QueryMessagesTool(Tool):
             limit=limit,
         )
         await store.touch_accessed([int(row["id"]) for row in rows])
-        lines = [self._format_row(row) for row in rows]
+        lines = [format_history_message(row) for row in rows]
         return {
             "conversation_id": conversation_id,
             "messages": "\n".join(lines) if lines else "(无记录)",
             "count": len(lines),
         }
-
-    @staticmethod
-    def _format_row(row: dict[str, Any]) -> str:
-        schema = (
-            runtime_config.get("llm_bot_schema")
-            if row.get("source") == "sophos"
-            else runtime_config.get("llm_user_schema")
-        )
-        return apply_schema(
-            schema,
-            time=format_timestamp(row),
-            mid=str(row["id"]),
-            name="Sophos" if row.get("source") == "sophos" else get_display_name(row),
-            uid="" if row.get("source") == "sophos" else str(row.get("user_id", "")),
-            message=str(row.get("plain_text") or ""),
-        )
 
 
 class GetUserTool(Tool):

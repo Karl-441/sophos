@@ -229,7 +229,8 @@ class LLMWorkflowRuntimeTests(unittest.IsolatedAsyncioTestCase):
         _, gemini_messages = GeminiProvider._convert_messages(actor_history)
         self.assertIn("query_messages", json.dumps(gemini_messages))
         self.assertIn("collected fact", json.dumps(gemini_messages))
-        self.assertNotIn("thoughtSignature", json.dumps(gemini_messages))
+        self.assertNotIn("collector-tool-signature", json.dumps(gemini_messages))
+        self.assertEqual(gemini_messages[-2]["parts"][0]["functionCall"]["name"], "query_messages")
         options = actor.calls[0]["request_options"]
         self.assertEqual(options.tool_choice, "required")
         self.assertEqual(options.cache.key, "collector-actor:1:actor")

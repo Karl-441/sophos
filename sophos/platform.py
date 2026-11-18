@@ -75,6 +75,12 @@ class MessageEvent:
 
 
 @dataclass(frozen=True, slots=True)
+class EnrichedContent:
+    text: str
+    rich_previews: tuple[str, ...] = ()  # card / bundle previews in message order
+
+
+@dataclass(frozen=True, slots=True)
 class SendMessageRequest:
     conversation_id: int
     text: str = ""
@@ -131,7 +137,7 @@ class PlatformAdapter(MessagingAdapter, Protocol):
         http_session: Any,
         vision_provider: Any,
         on_first_token: Callable[[], Awaitable[None]] | None = None,
-    ) -> str: ...
+    ) -> EnrichedContent: ...
 
 
 class MemberRole(StrEnum):

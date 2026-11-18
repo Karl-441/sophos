@@ -6,13 +6,14 @@ from unittest.mock import AsyncMock, patch
 import aiohttp
 
 from sophos.llm.anthropic import AnthropicProvider
-from sophos.llm.gemini import GeminiProvider
+from sophos.llm.gemini import GeminiProvider, GeminiToolCallFormatError
 from sophos.llm.openai_compat import OpenAICompatProvider
 from sophos.llm.provider import CachePlan, OpenAIRequestPolicy, ProviderRequestOptions
 from sophos.llm.schema import (
     compile_openai_strict_schema,
     strip_boundary_nulls,
 )
+from sophos.tools.messaging import SendMessageTool
 
 TOOL = {
     "type": "function",
@@ -338,7 +339,7 @@ class ProviderStreamingPolicyTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("additionalProperties", parameters["properties"]["filters"])
         self.assertFalse(tool["function"]["parameters"]["additionalProperties"])
 
-    def test_gemini_flattens_unsigned_tool_turns_and_keeps_signed_calls(self) -> None:
+    def test_gemini_replays_imported_and_signed_calls_as_native_parts(self) -> None:
         provider = GeminiProvider(
             base_url="https://generativelanguage.googleapis.com",
             api_key="test",
@@ -418,9 +419,13 @@ class ProviderStreamingPolicyTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
         self.assertEqual(contents[2]["parts"][0]["functionResponse"]["name"], "lookup")
-        self.assertEqual(contents[3]["parts"], [{"text": 'query_messages({"limit": 40})'}])
-        self.assertNotIn("functionCall", contents[3]["parts"][0])
-        self.assertEqual(contents[4]["parts"], [{"text": 'query_messages: {"messages":"log"}'}])
+        self.assertEqual(contents[3]["parts"], [{
+            "functionCall": {"name": "query_messages", "args": {"limit": 40}},
+            "thoughtSignature": "skip_thought_signature_validator",
+        }])
+        self.assertEqual(contents[4]["parts"], [{
+            "functionResponse": {"name": "query_messages", "response": {"messages": "log"}},
+        }])
         self.assertEqual(
             contents[5]["parts"],
             [
@@ -506,6 +511,56 @@ class GeminiRetryTests(unittest.IsolatedAsyncioTestCase):
         )
         provider._session = session
         return provider
+
+    async def _text_chat(self, text, *, required=True, native=False, stream=False, reason="STOP"):
+        parts = [{"text": text}]
+        if native:
+            parts.append({"functionCall": {"name": "send_message", "args": {"text": "native"}}})
+        data = {"candidates": [{"content": {"parts": parts}, "finishReason": reason}]}
+        reply = self.Response(200, data=data)
+        if stream:
+            chunks = [{"candidates": [{"content": {"parts": [{"text": text[:3]}]}}]},
+                      {"candidates": [{"content": {"parts": [{"text": text[3:]}]}, "finishReason": reason}]}]
+            reply.content = AsyncMock()
+            reply.content.readline.side_effect = [*(f"data: {json.dumps(c)}\n".encode() for c in chunks), b""]
+        provider = self._provider(self.Session([reply]))
+        provider._stream = stream
+        return await provider.chat(
+            [{"role": "user", "content": "hi"}], [SendMessageTool().to_function_schema()],
+            request_options=ProviderRequestOptions(tool_choice="required" if required else "auto"),
+        )
+
+    async def test_recovers_one_declared_call_with_reply_target(self):
+        for text, stream in [
+            ('send_message(reply_to_message_id=123, text="好 (OK)")', True),
+            ('send_message(reply_to_message_id=123) 好 (OK)', False),
+            ('send_message({"text":"好 (OK)", "reply_to_message_id":123})', False),
+        ]:
+            with self.subTest(text=text):
+                response = await self._text_chat(text, stream=stream)
+                self.assertEqual(response["finish_reason"], "tool_calls")
+                self.assertNotIn("content", response["message"])
+                call, = response["message"]["tool_calls"]
+                self.assertEqual(call["function"]["name"], "send_message")
+                self.assertEqual(json.loads(call["function"]["arguments"]),
+                                 {"reply_to_message_id": 123, "text": "好 (OK)"})
+
+    async def test_malformed_or_unavailable_text_call_fails_closed(self):
+        for text in ['例如 send_message(text="hi")', '```send_message(text="hi")```', 'recall_message(message_id=23)',
+                     'send_message(text=other())', 'send_message(text=3)', 'send_message()',
+                     'send_message(text="first"); send_message(text="second")']:
+            with self.subTest(text=text), self.assertRaises(GeminiToolCallFormatError):
+                await self._text_chat(text)
+        with self.assertRaises(GeminiToolCallFormatError):
+            await self._text_chat('send_message(reply_to_message_id=1) partial', stream=True, reason="MAX_TOKENS")
+
+    async def test_native_call_and_auto_text_take_precedence(self):
+        text = 'send_message(text="plain")'
+        response = await self._text_chat(text, native=True)
+        call, = response["message"]["tool_calls"]
+        self.assertEqual(json.loads(call["function"]["arguments"]), {"text": "native"})
+        auto = await self._text_chat(text, required=False)
+        self.assertEqual(auto["message"], {"role": "assistant", "content": text})
 
     async def test_retries_transient_response_and_honors_retry_after(self) -> None:
         session = self.Session(

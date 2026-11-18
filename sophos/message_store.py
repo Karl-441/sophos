@@ -164,8 +164,11 @@ class MessageStore:
         )
         return dict(row) if row else None
 
-    async def update_plain_text(self, message_id: int, plain_text: str) -> None:
-        await self._pool.execute("UPDATE messages SET plain_text = $2 WHERE id = $1", message_id, plain_text)
+    async def update_plain_text(self, message_id: int, plain_text: str, rich_previews: tuple[str, ...] = ()) -> None:
+        await self._pool.execute(
+            "UPDATE messages SET plain_text = $2, metadata = metadata || $3::jsonb WHERE id = $1",
+            message_id, plain_text, json.dumps({"rich_previews": rich_previews} if rich_previews else {}),
+        )
 
     async def update_image_metadata(self, message_id: int, image_infos: list[dict[str, str]]) -> None:
         await self._pool.execute(

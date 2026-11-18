@@ -5,15 +5,18 @@
 内部消息格式统一为 OpenAI Chat Completions 格式。
 """
 
+import ast
 import asyncio
 import json
 import logging
+import re
 import uuid
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any
 
 import aiohttp
+from jsonschema import Draft202012Validator
 
 from sophos.llm.provider import (
     ChatResponse,
@@ -34,27 +37,56 @@ _MAX_RETRY_DELAY_SECONDS = 30.0
 _RETRYABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
 
 
-def _format_tool_arguments(raw: Any) -> str:
-    if isinstance(raw, str):
-        try:
-            parsed = json.loads(raw)
-        except json.JSONDecodeError:
-            return raw
-        return json.dumps(parsed, ensure_ascii=False)
-    return json.dumps(raw, ensure_ascii=False)
+class GeminiToolCallFormatError(ValueError):
+    """A required tool call was returned as unusable text."""
 
 
-def _flatten_tool_calls(message: Message, tool_calls: list[dict[str, Any]]) -> str:
-    chunks: list[str] = []
-    content = message.get("content")
-    if content:
-        chunks.append(str(content))
-    for call in tool_calls:
-        function = call.get("function") or {}
-        name = str(function.get("name") or "")
-        args = _format_tool_arguments(function.get("arguments") or "{}")
-        chunks.append(f"{name}({args})")
-    return "\n".join(chunks)
+def _parse_text_call(text: str) -> tuple[str, dict[str, Any]]:
+    legacy = re.fullmatch(r"send_message\(reply_to_message_id=(\d+)\)[ \t]+(.+)", text, re.DOTALL)
+    if legacy:
+        return "send_message", {"reply_to_message_id": int(legacy[1]), "text": legacy[2]}
+    match = re.fullmatch(r"([A-Za-z_]\w*)\s*\((.*)\)", text, re.DOTALL)
+    if not match:
+        raise ValueError
+    if match[2].lstrip().startswith("{"):
+        args = json.loads(match[2])
+    else:
+        call = ast.parse(text, mode="eval").body
+        if (
+            not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name)
+            or call.func.id != match[1] or call.args or ast.get_source_segment(text, call) != text
+        ):
+            raise ValueError
+        args = {}
+        for kw in call.keywords:
+            if kw.arg is None or kw.arg in args:
+                raise ValueError
+            args[kw.arg] = ast.literal_eval(kw.value)
+    return match[1], args
+
+
+def _recover_required_call(response: ChatResponse, tools: list[dict[str, Any]]) -> None:
+    if response["message"].get("tool_calls"):
+        return
+    if response.get("native_metadata", {}).get("finishReason") != "STOP":
+        raise GeminiToolCallFormatError("Gemini did not finish a required tool call")
+    functions = {t["function"]["name"]: t["function"] for t in tools if t.get("type") == "function"}
+    try:
+        name, args = _parse_text_call((response["message"].get("content") or "").strip())
+        schema = functions[name].get("parameters") or {"type": "object"}
+        if not Draft202012Validator({"additionalProperties": False, **schema}).is_valid(args):
+            raise ValueError
+        arguments = json.dumps(args, ensure_ascii=False, allow_nan=False)
+    except (ValueError, TypeError, KeyError, SyntaxError, RecursionError):
+        raise GeminiToolCallFormatError("Gemini text did not match a declared tool call") from None
+    response["message"] = {
+        "role": "assistant",
+        "tool_calls": [{"id": f"call_{uuid.uuid4().hex[:8]}", "type": "function",
+                        "function": {"name": name, "arguments": arguments}}],
+    }
+    response["finish_reason"] = "tool_calls"
+    response["native_metadata"]["recovered_text_call"] = True
+    logger.debug("Recovered Gemini text tool call: %s", name)
 
 
 def _flatten_tool_results(messages: list[Message]) -> str:
@@ -146,14 +178,11 @@ class GeminiProvider(LLMProvider):
         """
         system_instruction: dict[str, Any] | None = None
         contents: list[dict[str, Any]] = []
-        index = 0
-        while index < len(messages):
-            msg = messages[index]
+        for msg in messages:
             role = msg.get("role", "user")
 
             if role == "system":
                 system_instruction = {"parts": [{"text": msg.get("content", "")}]}
-                index += 1
                 continue
 
             if role == "user":
@@ -163,25 +192,9 @@ class GeminiProvider(LLMProvider):
                         "parts": [{"text": msg.get("content", "")}],
                     }
                 )
-                index += 1
                 continue
 
             if role == "assistant":
-                tool_calls = list(msg.get("tool_calls") or [])
-                if tool_calls and not all(call.get("thought_signature") for call in tool_calls):
-                    tool_messages: list[Message] = []
-                    index += 1
-                    while index < len(messages) and messages[index].get("role") == "tool":
-                        tool_messages.append(messages[index])
-                        index += 1
-                    flattened = _flatten_tool_calls(msg, tool_calls)
-                    if flattened:
-                        contents.append({"role": "model", "parts": [{"text": flattened}]})
-                    results = _flatten_tool_results(tool_messages)
-                    if results:
-                        contents.append({"role": "user", "parts": [{"text": results}]})
-                    continue
-
                 parts: list[dict[str, Any]] = []
                 text_sig = msg.get("_gemini_text_signature")
                 if msg.get("content"):
@@ -189,10 +202,11 @@ class GeminiProvider(LLMProvider):
                     if text_sig:
                         text_part["thoughtSignature"] = text_sig
                     parts.append(text_part)
-                for tc in tool_calls:
+                for index, tc in enumerate(msg.get("tool_calls") or []):
                     fn = tc.get("function", {})
+                    raw = fn.get("arguments", "{}")
                     try:
-                        args = json.loads(fn.get("arguments", "{}"))
+                        args = raw if isinstance(raw, dict) else json.loads(raw)
                     except json.JSONDecodeError:
                         args = {}
                     fc_part: dict[str, Any] = {
@@ -200,10 +214,12 @@ class GeminiProvider(LLMProvider):
                     }
                     if tc.get("thought_signature"):
                         fc_part["thoughtSignature"] = tc["thought_signature"]
+                    elif index == 0:
+                        # Gemini's REST placeholder for imported calls without a signature.
+                        fc_part["thoughtSignature"] = "skip_thought_signature_validator"
                     parts.append(fc_part)
                 if parts:
                     contents.append({"role": "model", "parts": parts})
-                index += 1
                 continue
 
             if role == "tool":
@@ -221,10 +237,6 @@ class GeminiProvider(LLMProvider):
                     results = _flatten_tool_results([msg])
                     if results:
                         contents.append({"role": "user", "parts": [{"text": results}]})
-                index += 1
-                continue
-
-            index += 1
 
         return system_instruction, contents
 
@@ -367,6 +379,7 @@ class GeminiProvider(LLMProvider):
                 if key in data
             },
         }
+        result["native_metadata"]["finishReason"] = candidate.get("finishReason")
         logger.log(
             TRACE,
             "Gemini response:\n%s",
@@ -405,13 +418,16 @@ class GeminiProvider(LLMProvider):
 
         for attempt in range(1, _MAX_REQUEST_ATTEMPTS + 1):
             try:
-                return await self._chat_once(
+                response = await self._chat_once(
                     session,
                     payload,
                     messages_count=len(messages),
                     tools_count=len(tools) if tools else 0,
                     on_first_token=notify_first_token_once,
                 )
+                if tools and request_options and request_options.tool_choice == "required":
+                    _recover_required_call(response, tools)
+                return response
             except _GeminiAPIError as exc:
                 if attempt >= _MAX_REQUEST_ATTEMPTS or not self._is_retryable_response(
                     exc.status,
@@ -541,6 +557,7 @@ class GeminiProvider(LLMProvider):
         text_signature: str | None = None
         tool_calls: list[dict[str, Any]] = []
         finish_reason = "stop"
+        native_reason = None
         usage: UsageInfo | None = None
         chunk_count = 0
         first_token_seen = False
@@ -595,6 +612,7 @@ class GeminiProvider(LLMProvider):
                         tool_calls.append(tc)
                 raw_reason = candidate.get("finishReason")
                 if raw_reason:
+                    native_reason = raw_reason
                     reason_map = {
                         "STOP": "stop",
                         "MAX_TOKENS": "length",
@@ -638,6 +656,7 @@ class GeminiProvider(LLMProvider):
             "usage": usage,
             "finish_reason": finish_reason,
             "provider": "gemini",
+            "native_metadata": {"finishReason": native_reason},
         }
         logger.log(
             TRACE,

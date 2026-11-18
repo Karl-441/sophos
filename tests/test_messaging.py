@@ -1,3 +1,4 @@
+import json
 import unittest
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock
@@ -98,11 +99,12 @@ class MessageStoreTests(unittest.IsolatedAsyncioTestCase):
         pool = AsyncMock()
         store = MessageStore(pool)
 
-        await store.update_plain_text(88, "expanded")
+        await store.update_plain_text(88, "expanded", ("card preview",))
 
         self.assertIn("WHERE id = $1", pool.execute.await_args.args[0])
         self.assertNotIn("external_message_id", pool.execute.await_args.args[0])
-        self.assertEqual(pool.execute.await_args.args[1:], (88, "expanded"))
+        self.assertEqual(pool.execute.await_args.args[1:3], (88, "expanded"))
+        self.assertEqual(json.loads(pool.execute.await_args.args[3]), {"rich_previews": ["card preview"]})
 
 
 class _FakeAdapter:

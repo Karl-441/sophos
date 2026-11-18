@@ -14,6 +14,7 @@ from sophos.platform import (
     ConversationInfo,
     ConversationKind,
     ConversationRef,
+    EnrichedContent,
     IdentityRef,
     MemberInfo,
     MemberRole,
@@ -203,17 +204,18 @@ class OneBot11Adapter:
         http_session: Any,
         vision_provider: Any,
         on_first_token: Any = None,
-    ) -> str:
+    ) -> EnrichedContent:
         """Render OneBot-specific rich segments behind the adapter boundary."""
         raw_segments = message.raw_payload.get("message")
         if not isinstance(raw_segments, list):
-            return message.plain_text
+            return EnrichedContent(message.plain_text)
         group_id = (
             self._coerce_id(message.conversation.external_conversation_id)
             if message.conversation.kind == ConversationKind.GROUP
             else None
         )
-        return await expand_segments(
+        previews: list[str] = []
+        text = await expand_segments(
             raw_segments,
             api=self.api,
             store=store,
@@ -224,7 +226,9 @@ class OneBot11Adapter:
             adapter_binding_id=message.adapter_binding_id,
             conversation_id=message.conversation.conversation_id,
             on_first_token=on_first_token,
+            rich_previews=previews,
         )
+        return EnrichedContent(text, tuple(previews))
 
     async def _normalize_segments(self, segments: list[dict[str, Any]]) -> list[dict[str, Any]]:
         normalized: list[dict[str, Any]] = []
@@ -287,6 +291,8 @@ class OneBot11Adapter:
                 )
             elif segment_type == "video":
                 normalized.append({"type": "video", "data": dict(data)})
+            elif segment_type == "file":
+                normalized.append({"type": "file", "data": {"name": data.get("name"), "size": data.get("size")}})
             else:
                 normalized.append(
                     {

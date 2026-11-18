@@ -47,6 +47,7 @@ async def expand_segments(
     adapter_binding_id: int | None = None,
     conversation_id: int | None = None,
     depth: int = 0,
+    rich_previews: list[str] | None = None,
     on_first_token: Callable[[], Awaitable[None]] | None = None,
 ) -> str:
     """将消息段数组展开为富文本字符串。
@@ -87,6 +88,8 @@ async def expand_segments(
         except Exception:
             logger.warning("Segment expansion failed for type=%s", seg_type, exc_info=True)
             text = f"[{seg_type}]" if seg_type else ""
+        if rich_previews is not None and seg_type in {"json", "xml", "forward"}:
+            rich_previews.append(text)
         if text:
             parts.append(text)
     return "".join(parts).strip()
@@ -229,7 +232,7 @@ async def _expand_forward(data: dict, _type: str, ctx: _ExpandContext) -> str:
         if image_descs:
             inner_text = f"{inner_text} {image_descs}" if inner_text else image_descs
 
-        lines.append(f"{nickname}({uid}): {inner_text}")
+        lines.append(f"  {nickname}({uid}): {inner_text}")
 
         # 插入省略标记
         if skipped > 0 and idx == len([(i, m) for i, m in kept[:head_n]]) - 1:

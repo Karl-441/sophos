@@ -31,6 +31,8 @@ collector 与 default 都是工作流需要显式配置的一级模型槽；coll
 
 ## Transcript 与跨 Provider 传递
 
+主对话、增量刷新和 `query_messages` 共用聊天记录格式：消息头按模板显示时间、发言人、消息 ID 和回复目标，正文按平台标准消息段的原顺序展示提及、文字、媒体说明和转发摘录。
+
 `Transcript` 是只追加事件流，保存 message、provider response、tool call、tool result 和图转换。portable canonical payload 是跨 API 的真相来源；`NativeEnvelope` 同时保留 provider、API surface、model 和原生元数据。Gemini 的 thought signature 等必须 round-trip 的字段仍保留在 canonical message/tool call 扩展字段中。
 
 每次 provider 请求按节点生成历史副本，原始消息和 transcript 不被交接过滤修改：
@@ -40,7 +42,7 @@ collector 与 default 都是工作流需要显式配置的一级模型槽；coll
 - 无参数的工作流转换（如 `complete_collection`）及其结果不跨节点传递；带参数定义的转换保留标准调用和结果，因此 `request_more_information.requirements` 仍能交给 collector。同一轮混合读取和交接调用时，仅过滤控制记录，读取结果和失败信息保留。
 - 不对工具结果重新总结，不注入额外身份说明；节点 prompt 和指令不因交接而改写。原有节点指令仍只注入本次 provider 请求的 system 视图。
 
-Gemini 编译器沿用已有的无签名工具历史兼容路径；外来调用不会借用其它节点的 thought signature。完整 provider 响应仍可在原始 transcript 中审计。
+Gemini 用 `functionCall` / `functionResponse` 回放工具历史。并行调用保留各自的签名；对导入历史中缺少签名的首个调用，使用 Gemini 的 `skip_thought_signature_validator` 占位值。
 
 ## Provider 编译与 strict tools
 
@@ -48,7 +50,7 @@ Gemini 编译器沿用已有的无签名工具历史兼容路径；外来调用�
 
 - OpenAI 及 OpenAI-compatible：每个 function 下发 `strict: true`；object 递归设置 `additionalProperties: false`；全部 property 进入 `required`，canonical 可选参数在边界变为 nullable。执行前删除仅由边界编译引入的 null 占位。
 - Anthropic：工具使用原生顶层 `strict: true`，递归关闭额外 object properties，同时保留 canonical optionality。
-- Gemini：原生 API 没有 `strict` 字段；自动工具选择使用 `VALIDATED`，强制工具调用使用 `ANY`，禁用工具使用 `NONE`。
+- Gemini：自动工具选择使用 `VALIDATED`，强制工具调用使用 `ANY`，禁用工具使用 `NONE`。`ANY` 优先使用原生调用；遇到完整的文本调用时，按本轮工具声明校验名称与参数后执行。无法恢复则记入「最近报错」，结束本次工作流。
 
 Provider 返回的 cache read/write token 与原生 usage 会进入统一 `UsageInfo`，响应 ID、model 等进入 `native_metadata`。
 

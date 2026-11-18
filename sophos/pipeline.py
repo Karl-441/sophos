@@ -354,73 +354,11 @@ async def _load_description_overrides() -> dict[str, str]:
     return {r["tool_name"]: r["description"] for r in rows}
 
 
-_RAW_TOOL_CALL_RE = re.compile(
-    r"^(send_message|set_profile_self|set_profile_context|set_profile_user|write_memory|"
-    r"search_memory|delete_memory|correct_image_description|"
-    r"query_messages|rename_conversation|set_member_nickname|web_search|web_fetch|view_image|"
-    r"generate_image|check_image_queue)\s*[\(\{]",
-)
-
-
-_RE_REPLY_PREFIX = re.compile(r"^\[回复[^\]]*\]\s*")
-
-
-def _sanitize_fallback_reply(text: str) -> str | None:
-    """如果 fallback 文本像 raw tool call，尝试提取实际回复；无法提取则返回 None。
-
-    Gemini 有时会把工具调用以文本形式输出而非使用 function calling 机制。
-    """
-    stripped = _RE_REPLY_PREFIX.sub("", text).strip()
-
-    # 以工具名开头 → 大概率是 raw tool call
-    m = _RAW_TOOL_CALL_RE.match(stripped)
-    if m:
-        tool_name = m.group(1)
-        if tool_name == "send_message":
-            json_m = re.search(r"\{.*\}", stripped, re.DOTALL)
-            if json_m:
-                try:
-                    data = json.loads(json_m.group())
-                    if isinstance(data, dict) and isinstance(data.get("text"), str):
-                        logger.debug("Extracted reply text from raw send_message call")
-                        return data["text"]
-                except (json.JSONDecodeError, TypeError):
-                    pass
-        logger.warning("Fallback content looks like raw tool call (%s), skipping", m.group(1))
-        return None
-
-    # 纯 JSON 对象 → 可能是 send_message 参数
-    if stripped.startswith("{") and stripped.endswith("}"):
-        try:
-            data = json.loads(stripped)
-            if isinstance(data, dict) and isinstance(data.get("text"), str):
-                logger.debug("Extracted reply text from JSON fallback content")
-                return data["text"]
-        except (json.JSONDecodeError, TypeError):
-            pass
-        logger.warning("Fallback content is raw JSON, skipping")
-        return None
-
-    return text
-
-
 def _is_recognizing(row: dict[str, Any]) -> bool:
     extra = row.get("extra") or {}
     if isinstance(extra, str):
         extra = json.loads(extra)
     return bool(extra.get("images_recognizing"))
-
-
-async def _notify_workflow_failure(ctx: PipelineContext) -> None:
-    try:
-        await ctx.message_service.send_message(
-            SendMessageRequest(
-                conversation_id=ctx.conversation_id,
-                text="模型服务暂时无响应，请稍后再试。",
-            )
-        )
-    except Exception:
-        logger.exception("Failed to notify conversation after agent workflow failure")
 
 
 async def _handle_llm_trigger(ctx: PipelineContext) -> None:
@@ -693,7 +631,6 @@ async def _handle_llm_trigger(ctx: PipelineContext) -> None:
             await observability.record_error("workflow", exc)
         observability.workflow_failed()
         logger.exception("Agent workflow failed")
-        await _notify_workflow_failure(ctx)
         return
     ctx.state["agent_workflow"] = run.to_state_dict()
     ctx.state["agent_transcript"] = transcript.to_list()
@@ -771,10 +708,10 @@ class EnrichMessageStage(Stage):
                 vision_provider=ctx.provider_mgr.get_vision_provider(),
                 on_first_token=_mark_streaming,
             )
-            if enriched != ctx.text:
+            if enriched.text != ctx.text or enriched.rich_previews:
                 if message_id is not None:
-                    await ctx.store.update_plain_text(message_id, enriched)
-                ctx.text = enriched
+                    await ctx.store.update_plain_text(message_id, enriched.text, enriched.rich_previews)
+                ctx.text = enriched.text
         except Exception:
             logger.warning("Message enrichment failed", exc_info=True)
         await next_stage()
