@@ -76,13 +76,14 @@ class CachePlan:
     """Provider-neutral prompt cache intent.
 
     Provider adapters compile this intent to native cache controls where the API
-    exposes them. ``key`` describes a stable routing namespace; it is not a cache
-    object identifier and providers that do not expose such a key may ignore it.
+    exposes them. ``key`` describes a stable routing namespace; ``message_checkpoints``
+    marks indices in the request ``messages`` list where reusable prefix boundaries end.
     """
 
     enabled: bool = True
     key: str | None = None
     preferred_ttl_seconds: int | None = None
+    message_checkpoints: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,6 +103,7 @@ class OpenAIRequestPolicy:
     accumulated_message_fields: frozenset[str] = frozenset()
     requires_assistant_content_for_tool_calls: bool = False
     strict_optional_mode: Literal["nullable", "required"] = "nullable"
+    cache_retention: Literal["in_memory", "24h"] | None = None
 
     def allows(self, parameter: str) -> bool:
         return self.allowed_body_parameters is None or parameter in self.allowed_body_parameters
@@ -121,6 +123,8 @@ class OpenAIRequestPolicy:
         }
         if self.allowed_body_parameters is not None:
             result["allowed_body_parameters"] = sorted(self.allowed_body_parameters)
+        if self.cache_retention is not None:
+            result["cache_retention"] = self.cache_retention
         return result
 
     @classmethod
@@ -128,6 +132,7 @@ class OpenAIRequestPolicy:
         value = value or {}
         allowed = value.get("allowed_body_parameters")
         accumulated = value.get("accumulated_message_fields")
+        retention = value.get("cache_retention")
         return cls(
             allowed_body_parameters=(
                 frozenset(str(item) for item in allowed)
@@ -147,6 +152,7 @@ class OpenAIRequestPolicy:
                 if value.get("strict_optional_mode") == "required"
                 else "nullable"
             ),
+            cache_retention=retention if retention in {"in_memory", "24h"} else None,
         )
 
 
@@ -223,6 +229,10 @@ def normalize_provider_policy(value: Any) -> dict[str, Any]:
     optional_mode = openai.get("strict_optional_mode")
     if optional_mode is not None and optional_mode not in {"nullable", "required"}:
         raise ValueError("strict_optional_mode must be nullable or required")
+
+    cache_retention = openai.get("cache_retention")
+    if cache_retention is not None and cache_retention not in {"in_memory", "24h"}:
+        raise ValueError("cache_retention must be in_memory or 24h")
     return normalized
 
 

@@ -168,7 +168,27 @@ class GeminiProvider(LLMProvider):
     # ── OpenAI → Gemini 转换 ──────────────────────────────
 
     @staticmethod
+    def _convert_user_parts(content: Any) -> list[dict[str, Any]]:
+        if isinstance(content, list):
+            parts: list[dict[str, Any]] = []
+            for item in content:
+                if not isinstance(item, dict):
+                    continue
+                itype = item.get("type")
+                if itype == "text":
+                    parts.append({"text": str(item.get("text", ""))})
+                elif itype == "image_url":
+                    url = str((item.get("image_url") or {}).get("url") or "")
+                    if url.startswith("data:") and ";base64," in url:
+                        header, b64_data = url.split(";base64,", 1)
+                        mime_type = header.removeprefix("data:") or "image/png"
+                        parts.append({"inlineData": {"mimeType": mime_type, "data": b64_data}})
+            return parts or [{"text": ""}]
+        return [{"text": "" if content is None else str(content)}]
+
+    @classmethod
     def _convert_messages(
+        cls,
         messages: list[Message],
     ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
         """将 OpenAI messages 转换为 Gemini contents + systemInstruction。
@@ -186,12 +206,11 @@ class GeminiProvider(LLMProvider):
                 continue
 
             if role == "user":
-                contents.append(
-                    {
-                        "role": "user",
-                        "parts": [{"text": msg.get("content", "")}],
-                    }
-                )
+                user_parts = cls._convert_user_parts(msg.get("content", ""))
+                if contents and contents[-1]["role"] == "user":
+                    contents[-1]["parts"].extend(user_parts)
+                else:
+                    contents.append({"role": "user", "parts": user_parts})
                 continue
 
             if role == "assistant":
@@ -219,7 +238,15 @@ class GeminiProvider(LLMProvider):
                         fc_part["thoughtSignature"] = "skip_thought_signature_validator"
                     parts.append(fc_part)
                 if parts:
-                    contents.append({"role": "model", "parts": parts})
+                    if (
+                        contents
+                        and contents[-1]["role"] == "model"
+                        and not any("functionCall" in p for p in contents[-1]["parts"])
+                        and not any("functionCall" in p for p in parts)
+                    ):
+                        contents[-1]["parts"].extend(parts)
+                    else:
+                        contents.append({"role": "model", "parts": parts})
                 continue
 
             if role == "tool":
@@ -236,7 +263,10 @@ class GeminiProvider(LLMProvider):
                 else:
                     results = _flatten_tool_results([msg])
                     if results:
-                        contents.append({"role": "user", "parts": [{"text": results}]})
+                        if contents and contents[-1]["role"] == "user":
+                            contents[-1]["parts"].append({"text": results})
+                        else:
+                            contents.append({"role": "user", "parts": [{"text": results}]})
 
         return system_instruction, contents
 

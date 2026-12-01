@@ -1,7 +1,12 @@
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from sophos.identity_prompt import build_identity_block, build_identity_variables
+from sophos.identity_prompt import (
+    build_identity_block,
+    build_identity_variables,
+    build_prompt_values,
+    format_turn_runtime_block,
+)
 
 
 class IdentityPromptTests(unittest.IsolatedAsyncioTestCase):
@@ -44,6 +49,33 @@ class IdentityPromptTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(values["current_user_roles"], "master")
         self.assertEqual(values["master_users"], "- user_id=11, display_name=Owner")
         self.assertIn("Master（主人）用户", values["identity_context"])
+
+    async def test_static_runtime_context_excludes_volatile_turn_fields(self) -> None:
+        pool = AsyncMock()
+        pool.fetch.return_value = [{"role": "master"}]
+        with patch(
+            "sophos.identity_prompt.permission.list_masters",
+            AsyncMock(return_value=[{"user_id": 7, "display_name": "Owner"}]),
+        ):
+            values = await build_prompt_values(
+                pool,
+                current_user_id=99,
+                self_user_id=3,
+                conversation_id=19,
+                conversation_kind="group",
+            )
+
+        # Static runtime_context in system prompt must not vary by minute or current speaker
+        self.assertNotIn("user_id=99", values["runtime_context"])
+        self.assertNotIn(values["current_time"], values["runtime_context"])
+        self.assertIn("conversation_id=19", values["runtime_context"])
+
+        # Volatile metadata belongs in the tail <runtime_context> block
+        tail = format_turn_runtime_block(values, ["[联想]\n- 记忆A"])
+        self.assertTrue(tail.startswith("<runtime_context>\n"))
+        self.assertIn(values["current_time"], tail)
+        self.assertIn("user_id=99", tail)
+        self.assertIn("[联想]\n- 记忆A", tail)
 
 
 if __name__ == "__main__":

@@ -20,7 +20,7 @@ import asyncpg
 
 from sophos import observability, prompts, runtime_config
 from sophos.config import settings
-from sophos.llm.provider import LLMProvider
+from sophos.llm.provider import CachePlan, LLMProvider, ProviderRequestOptions
 
 logger = logging.getLogger(__name__)
 
@@ -149,32 +149,36 @@ async def describe_image(
     context_messages: list[dict[str, Any]] | None = None,
     prev_description: str = "",
     correction_hint: str = "",
+    conversation_id: int | None = None,
     on_first_token: FirstTokenCallback | None = None,
 ) -> str:
     """调用 VLM 描述图片。返回描述文本。"""
     data_uri = f"data:{mime_type};base64,{base64.b64encode(image_data).decode()}"
 
-    # 构建 system prompt
-    if prev_description:
-        system_text = prompts.render("vision.refine", {"prev_description": prev_description}).text
-        if correction_hint:
-            system_text += f"\n用户指出：{correction_hint}"
-    else:
-        system_text = prompts.get("vision.describe")
+    # system 始终固定为静态图片描述指令，复核上下文后置到图片所在 user 消息以保护前缀缓存
+    system_text = prompts.get("vision.describe")
 
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": system_text},
     ]
-    # 注入聊天上下文（纯文本，帮助 VLM 理解语境）
     if context_messages:
         for msg in context_messages:
             messages.append({"role": msg.get("role", "user"), "content": msg.get("content", "")})
-    # 图片
-    messages.append(
-        {
-            "role": "user",
-            "content": [{"type": "image_url", "image_url": {"url": data_uri}}],
-        }
+
+    checkpoints = (len(messages) - 1,) if context_messages else ()
+    user_parts: list[dict[str, Any]] = [
+        {"type": "image_url", "image_url": {"url": data_uri}},
+    ]
+    if prev_description:
+        refine_text = prompts.render("vision.refine", {"prev_description": prev_description}).text
+        if correction_hint:
+            refine_text += f"\n用户指出：{correction_hint}"
+        user_parts.append({"type": "text", "text": refine_text})
+
+    messages.append({"role": "user", "content": user_parts})
+    cache_key = f"vision:{conversation_id}" if conversation_id is not None else "vision:global"
+    request_options = ProviderRequestOptions(
+        cache=CachePlan(key=cache_key, message_checkpoints=checkpoints),
     )
 
     try:
@@ -187,6 +191,7 @@ async def describe_image(
                 temperature=0.3,
                 max_tokens=runtime_config.get("vision_max_tokens"),
                 on_first_token=on_first_token,
+                request_options=request_options,
             ),
             timeout=runtime_config.get("vision_generation_timeout"),
         )
@@ -254,6 +259,7 @@ async def process_image_segment(
     session: aiohttp.ClientSession,
     vision_provider: LLMProvider | None,
     context_messages: list[dict[str, Any]] | None = None,
+    conversation_id: int | None = None,
     on_first_token: FirstTokenCallback | None = None,
     attempts: int = 1,
 ) -> dict[str, str] | None:
@@ -286,6 +292,7 @@ async def process_image_segment(
                     context_messages=context_messages,
                     prev_description=entry.get("description", ""),
                     correction_hint=entry.get("correction_hint", "") or "",
+                    conversation_id=conversation_id,
                     on_first_token=on_first_token,
                 )
                 break
@@ -330,6 +337,7 @@ async def process_message_images(
     session: aiohttp.ClientSession,
     vision_provider: LLMProvider | None,
     context_messages: list[dict[str, Any]] | None = None,
+    conversation_id: int | None = None,
     on_first_token: FirstTokenCallback | None = None,
     attempts: int = 1,
 ) -> list[dict[str, str]]:
@@ -347,6 +355,7 @@ async def process_message_images(
             session=session,
             vision_provider=vision_provider,
             context_messages=context_messages,
+            conversation_id=conversation_id,
             on_first_token=on_first_token,
             attempts=attempts,
         )

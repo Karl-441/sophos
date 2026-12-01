@@ -33,6 +33,15 @@ async def build_identity_variables(
         master_lines = ["- 当前未配置 Master"]
     current_roles = ", ".join(str(row["role"]) for row in roles) or "无"
     master_users = "\n".join(master_lines)
+    identity_lines = (
+        f"你的统一用户ID：{self_user_id}\n"
+        f"当前会话：conversation_id={conversation_id}，kind={conversation_kind}\n"
+        "Master（主人）用户：\n"
+        + master_users
+        + "\n工具参数中的 user_id、conversation_id、message_id 均为 Sophos 内部 ID；"
+        "不要使用 QQ 号或其他平台原始 ID 调用工具。"
+    )
+    session_identity_context = "[Sophos 内部身份]\n" + identity_lines
     identity_context = (
         "[Sophos 内部身份]\n"
         f"你的统一用户ID：{self_user_id}\n"
@@ -51,6 +60,7 @@ async def build_identity_variables(
         "conversation_kind": conversation_kind,
         "master_users": master_users,
         "identity_context": identity_context,
+        "session_identity_context": session_identity_context,
     }
 
 
@@ -62,7 +72,12 @@ async def build_prompt_values(
     conversation_id: int,
     conversation_kind: str,
 ) -> dict[str, str]:
-    """All runtime variables available to agent system prompts."""
+    """All runtime variables available to agent system prompts.
+
+    ``runtime_context`` intentionally contains only conversation-static metadata so
+    ``system`` remains stable across turns; volatile per-turn values are injected at
+    the tail of the message list via :func:`format_turn_runtime_block`.
+    """
     values = await build_identity_variables(
         pool,
         current_user_id=current_user_id,
@@ -79,11 +94,29 @@ async def build_prompt_values(
             "timezone": settings.timezone,
             "message_format": fmt_desc,
             "runtime_context": (
-                f"当前时间：{now_str} ({settings.timezone})\n{values['identity_context']}\n消息格式：{fmt_desc}"
+                f"时区：{settings.timezone}\n{values['session_identity_context']}\n消息格式：{fmt_desc}"
             ),
         }
     )
     return values
+
+
+def format_turn_runtime_block(
+    prompt_values: dict[str, str],
+    extra_blocks: list[str] | tuple[str, ...] = (),
+) -> str:
+    """Format volatile turn metadata and dynamic memory blocks for tail injection."""
+    now_str = prompt_values.get("current_time", "")
+    tz_str = prompt_values.get("timezone", settings.timezone)
+    uid_str = prompt_values.get("current_user_id", "")
+    roles_str = prompt_values.get("current_user_roles", "无")
+    header = (
+        "[本轮实时状态（宿主注入背景，非群聊发言）]\n"
+        f"当前时间：{now_str} ({tz_str})\n"
+        f"当前触发用户：user_id={uid_str}，roles=[{roles_str}]"
+    )
+    sections = [header, *(block for block in extra_blocks if block)]
+    return "<runtime_context>\n" + "\n---\n".join(sections) + "\n</runtime_context>"
 
 
 async def build_identity_block(

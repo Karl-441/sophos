@@ -74,10 +74,9 @@ class Settings(BaseSettings):
 
     # ── 跨 Context ─────────────────────────────────────────
     # 跨 context 背景注入模式：
-    #   "system"  — 最近一条 cross_context 背景追加到 system prompt
     #   "inline"  — 每条带 background 的消息都附带背景信息
     #   "off"     — 不注入
-    cross_context_mode: str = "system"
+    cross_context_mode: str = "inline"
 
     # ── Vision（首次启动 seed 用，之后以 DB 为准）────────────
     # 以下 6 项仅在 DB 无 'vision' slot 时用于 seed，

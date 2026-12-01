@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, patch
 
 from sophos import runtime_config
 from sophos.llm.context import _build_flat, _build_multi_turn, format_image_descriptions, format_new_messages
-from sophos.message_store import MessageStore
+from sophos.message_store import MessageStore, reset_window_anchors
 from sophos.tools.messaging import QueryMessagesTool
 
 
@@ -72,6 +72,53 @@ class HistoryDisplayTests(unittest.IsolatedAsyncioTestCase):
         text = 'send_message(text="示例")'
         with patch.dict(runtime_config._cache, {"llm_user_schema": "{{message}}"}):
             self.assertEqual(_build_multi_turn([{"plain_text": text}], "")[1], {"role": "user", "content": text})
+
+
+class AnchoredContextWindowTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        reset_window_anchors()
+
+    def tearDown(self) -> None:
+        reset_window_anchors()
+
+    async def test_anchored_window_grows_until_high_watermark_then_steps(self) -> None:
+        all_rows = [{"id": i} for i in range(1, 200)]
+
+        async def fake_fetch(sql: str, *args):
+            if "m.id >= $2" in sql:
+                anchor_id, limit = args[1], args[2]
+                eligible = [r for r in all_rows if r["id"] <= current_max and r["id"] >= anchor_id]
+                return list(reversed(eligible))[:limit]
+            limit = args[1]
+            eligible = [r for r in all_rows if r["id"] <= current_max]
+            return list(reversed(eligible))[:limit]
+
+        pool = AsyncMock()
+        pool.fetch.side_effect = fake_fetch
+        store = MessageStore(pool)
+
+        with patch.dict(runtime_config._cache, {"max_context_messages": 100}):
+            # Cold start at message 100 -> loads low_watermark=80 rows (21..100), anchors at 21
+            current_max = 100
+            r1 = await store.get_context(conversation_id=9)
+            self.assertEqual((r1[0]["id"], r1[-1]["id"], len(r1)), (21, 100, 80))
+
+            # Advance to message 140 -> stays anchored at 21, grows to high_watermark=120 rows (21..140)
+            current_max = 140
+            r2 = await store.get_context(conversation_id=9)
+            self.assertEqual((r2[0]["id"], r2[-1]["id"], len(r2)), (21, 140, 120))
+
+            # Advance to message 141 -> exceeds 120, steps back to 80 rows (62..141), new anchor=62
+            current_max = 141
+            r3 = await store.get_context(conversation_id=9)
+            self.assertEqual((r3[0]["id"], r3[-1]["id"], len(r3)), (62, 141, 80))
+
+            # Idle expiry resets back to 80 rows even below 120
+            current_max = 155
+            r4 = await store.get_context(conversation_id=9)
+            self.assertEqual((r4[0]["id"], r4[-1]["id"], len(r4)), (62, 155, 94))
+            r5 = await store.get_context(conversation_id=9, idle_ttl=-1.0)
+            self.assertEqual((r5[0]["id"], r5[-1]["id"], len(r5)), (76, 155, 80))
 
 
 if __name__ == "__main__":

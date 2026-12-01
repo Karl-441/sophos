@@ -118,7 +118,7 @@ class MemoryStore:
         if not user_ids:
             return []
         rows = await self._pool.fetch(
-            "SELECT user_id, content, keywords FROM memory_profile_user WHERE user_id = ANY($1)",
+            "SELECT user_id, content, keywords FROM memory_profile_user WHERE user_id = ANY($1) ORDER BY user_id",
             user_ids,
         )
         result = []
@@ -140,6 +140,7 @@ class MemoryStore:
                 SELECT 1 FROM jsonb_array_elements_text(keywords) kw
                 WHERE $1 ILIKE '%%' || kw || '%%'
             )
+            ORDER BY user_id
             """,
             text,
         )

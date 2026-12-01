@@ -40,7 +40,7 @@ class AnthropicProvider(LLMProvider):
         stream: bool = True,
         extra_body: dict[str, Any] | None = None,
     ) -> None:
-        self._root = base_url.rstrip("/")
+        self._root = base_url.strip().rstrip("/").removesuffix("/v1")
         self._api_key = api_key
         self._model = model
         self._default_temperature = default_temperature
@@ -64,32 +64,81 @@ class AnthropicProvider(LLMProvider):
     # ── OpenAI → Anthropic 转换 ───────────────────────────
 
     @staticmethod
-    def _convert_messages(
+    def _convert_user_content(content: Any) -> list[dict[str, Any]]:
+        if isinstance(content, list):
+            blocks: list[dict[str, Any]] = []
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                ptype = part.get("type")
+                if ptype == "text":
+                    blocks.append({"type": "text", "text": str(part.get("text", ""))})
+                elif ptype == "image_url":
+                    url = str((part.get("image_url") or {}).get("url") or "")
+                    if url.startswith("data:") and ";base64," in url:
+                        header, b64_data = url.split(";base64,", 1)
+                        mime_type = header.removeprefix("data:") or "image/png"
+                        blocks.append(
+                            {
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": mime_type,
+                                    "data": b64_data,
+                                },
+                            }
+                        )
+                    elif url:
+                        blocks.append({"type": "image", "source": {"type": "url", "url": url}})
+                else:
+                    blocks.append(dict(part))
+            return blocks or [{"type": "text", "text": ""}]
+        return [{"type": "text", "text": "" if content is None else str(content)}]
+
+    @staticmethod
+    def _append_role_blocks(
+        result: list[dict[str, Any]],
+        role: str,
+        blocks: list[dict[str, Any]],
+    ) -> tuple[int, int]:
+        """Coalesce consecutive same-role messages as distinct content blocks."""
+        if result and result[-1]["role"] == role:
+            if not isinstance(result[-1]["content"], list):
+                prev_text = str(result[-1]["content"] or "")
+                result[-1]["content"] = [{"type": "text", "text": prev_text}] if prev_text else []
+            result[-1]["content"].extend(blocks)
+        else:
+            result.append({"role": role, "content": list(blocks)})
+        return len(result) - 1, len(result[-1]["content"]) - 1
+
+    @classmethod
+    def _convert_messages_with_positions(
+        cls,
         messages: list[Message],
-    ) -> tuple[str | None, list[dict[str, Any]]]:
-        """将 OpenAI messages 转换为 Anthropic messages + system。
-
-        Returns:
-            (system_text, messages)
-        """
-        system_text: str | None = None
+    ) -> tuple[str | None, list[dict[str, Any]], dict[int, tuple[int, int]]]:
+        """Convert OpenAI messages to Anthropic format and track (msg_idx, block_idx) per source message."""
+        system_parts: list[str] = []
         result: list[dict[str, Any]] = []
+        positions: dict[int, tuple[int, int]] = {}
 
-        for msg in messages:
+        for idx, msg in enumerate(messages):
             role = msg.get("role", "user")
 
             if role == "system":
-                system_text = msg.get("content", "")
+                sys_content = msg.get("content")
+                if sys_content:
+                    system_parts.append(str(sys_content))
                 continue
 
             if role == "user":
-                result.append({"role": "user", "content": msg.get("content", "")})
+                blocks = cls._convert_user_content(msg.get("content"))
+                positions[idx] = cls._append_role_blocks(result, "user", blocks)
                 continue
 
             if role == "assistant":
                 content_blocks: list[dict[str, Any]] = []
                 if msg.get("content"):
-                    content_blocks.append({"type": "text", "text": msg["content"]})
+                    content_blocks.append({"type": "text", "text": str(msg["content"])})
                 for tc in msg.get("tool_calls", []):
                     fn = tc.get("function", {})
                     try:
@@ -104,34 +153,53 @@ class AnthropicProvider(LLMProvider):
                             "input": inp,
                         }
                     )
-                result.append(
-                    {
-                        "role": "assistant",
-                        "content": content_blocks if content_blocks else "",
-                    }
-                )
+                if content_blocks:
+                    positions[idx] = cls._append_role_blocks(result, "assistant", content_blocks)
+                elif not result or result[-1]["role"] != "assistant":
+                    result.append({"role": "assistant", "content": ""})
                 continue
 
             if role == "tool":
-                # Anthropic: tool results 放在 user message 的 tool_result blocks 中
                 tr_block = {
                     "type": "tool_result",
                     "tool_use_id": msg.get("tool_call_id", ""),
                     "content": msg.get("content", ""),
                 }
-                # 合并连续 tool results 到同一个 user message
-                if (
-                    result
-                    and result[-1]["role"] == "user"
-                    and isinstance(result[-1]["content"], list)
-                    and all(isinstance(b, dict) and b.get("type") == "tool_result" for b in result[-1]["content"])
-                ):
-                    result[-1]["content"].append(tr_block)
-                else:
-                    result.append({"role": "user", "content": [tr_block]})
+                positions[idx] = cls._append_role_blocks(result, "user", [tr_block])
                 continue
 
+        system_text = "\n\n".join(system_parts) if system_parts else None
+        return system_text, result, positions
+
+    @classmethod
+    def _convert_messages(
+        cls,
+        messages: list[Message],
+    ) -> tuple[str | None, list[dict[str, Any]]]:
+        """将 OpenAI messages 转换为 Anthropic messages + system。"""
+        system_text, result, _ = cls._convert_messages_with_positions(messages)
         return system_text, result
+
+    @staticmethod
+    def _resolve_non_empty_block(
+        converted_msgs: list[dict[str, Any]],
+        pos: tuple[int, int] | None,
+    ) -> tuple[int, int] | None:
+        if pos is None:
+            return None
+        start_m, start_b = pos
+        for m_i in range(start_m, -1, -1):
+            content = converted_msgs[m_i].get("content")
+            if not isinstance(content, list) or not content:
+                continue
+            hi = start_b if m_i == start_m else len(content) - 1
+            for b_i in range(min(hi, len(content) - 1), -1, -1):
+                block = content[b_i]
+                if isinstance(block, dict) and (
+                    block.get("type") != "text" or bool(block.get("text"))
+                ):
+                    return m_i, b_i
+        return None
 
     @staticmethod
     def _convert_tools(
@@ -169,7 +237,7 @@ class AnthropicProvider(LLMProvider):
         request_options: ProviderRequestOptions | None,
     ) -> dict[str, Any]:
         options = request_options or ProviderRequestOptions()
-        system_text, converted_msgs = self._convert_messages(messages)
+        system_text, converted_msgs, positions = self._convert_messages_with_positions(messages)
         payload: dict[str, Any] = {
             "model": self._model,
             "max_tokens": max_tokens if max_tokens is not None else self._default_max_tokens,
@@ -190,7 +258,24 @@ class AnthropicProvider(LLMProvider):
                 and options.cache.preferred_ttl_seconds >= 3600
             ):
                 cache_control["ttl"] = "1h"
-            payload["cache_control"] = cache_control
+
+            remaining = 4
+            if system_text:
+                payload["system"] = [
+                    {"type": "text", "text": system_text, "cache_control": dict(cache_control)}
+                ]
+                remaining -= 1
+            elif payload.get("tools"):
+                payload["tools"][-1]["cache_control"] = dict(cache_control)
+                remaining -= 1
+
+            targets: list[tuple[int, int]] = []
+            for msg_idx in options.cache.message_checkpoints:
+                resolved = self._resolve_non_empty_block(converted_msgs, positions.get(msg_idx))
+                if resolved is not None and resolved not in targets:
+                    targets.append(resolved)
+            for m_i, b_i in targets[-remaining:] if remaining > 0 else ():
+                converted_msgs[m_i]["content"][b_i]["cache_control"] = dict(cache_control)
         payload.update(self._extra_body)
         return payload
 

@@ -80,6 +80,16 @@ class ProviderCompilationTests(unittest.TestCase):
         self.assertEqual(payload["tool_choice"], "required")
         self.assertEqual(payload["prompt_cache_key"], "workflow:collector")
 
+    def test_openai_cache_retention_policy_is_compiled_when_configured(self) -> None:
+        provider = OpenAICompatProvider(
+            base_url="https://api.openai.com/v1",
+            api_key="test",
+            model="gpt-5",
+            request_policy=OpenAIRequestPolicy(cache_retention="24h"),
+        )
+        payload = provider._build_payload(self.messages, [TOOL], None, None, self.options)
+        self.assertEqual(payload["prompt_cache_retention"], "24h")
+
     def test_openai_policy_filters_unsupported_body_parameters(self) -> None:
         policy = OpenAIRequestPolicy(
             allowed_body_parameters=frozenset({"model", "messages", "max_tokens", "tools"}),
@@ -271,12 +281,61 @@ class ProviderStreamingPolicyTests(unittest.IsolatedAsyncioTestCase):
             api_key="test",
             model="model",
         )
-        payload = provider._build_payload(self.messages, [TOOL], None, None, self.options)
+        messages = [
+            {"role": "system", "content": "stable"},
+            {"role": "user", "content": "msg-1"},
+            {"role": "user", "content": "msg-2"},
+            {"role": "user", "content": "<runtime_context>ephemeral</runtime_context>"},
+        ]
+        options = ProviderRequestOptions(
+            tool_choice="required",
+            cache=CachePlan(
+                key="workflow:collector:7",
+                preferred_ttl_seconds=3600,
+                message_checkpoints=(1, 2),
+            ),
+        )
+        payload = provider._build_payload(messages, [TOOL], None, None, options)
 
         self.assertTrue(payload["tools"][0]["strict"])
         self.assertFalse(payload["tools"][0]["input_schema"]["additionalProperties"])
         self.assertEqual(payload["tool_choice"], {"type": "any"})
-        self.assertEqual(payload["cache_control"], {"type": "ephemeral", "ttl": "1h"})
+        self.assertNotIn("cache_control", payload)
+        expected_cc = {"type": "ephemeral", "ttl": "1h"}
+        self.assertEqual(payload["system"], [{"type": "text", "text": "stable", "cache_control": expected_cc}])
+        # Consecutive user messages coalesce into distinct blocks of a single user turn,
+        # preserving exact block boundaries before ephemeral tail blocks.
+        self.assertEqual(len(payload["messages"]), 1)
+        user_blocks = payload["messages"][0]["content"]
+        self.assertEqual(
+            user_blocks,
+            [
+                {"type": "text", "text": "msg-1", "cache_control": expected_cc},
+                {"type": "text", "text": "msg-2", "cache_control": expected_cc},
+                {"type": "text", "text": "<runtime_context>ephemeral</runtime_context>"},
+            ],
+        )
+
+    def test_gemini_coalesces_consecutive_same_role_text_turns(self) -> None:
+        provider = GeminiProvider(
+            base_url="https://generativelanguage.googleapis.com",
+            api_key="test",
+            model="model",
+        )
+        _, contents = provider._convert_messages(
+            [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "u1"},
+                {"role": "user", "content": "u2"},
+                {"role": "assistant", "content": "a1"},
+                {"role": "assistant", "content": "a2"},
+                {"role": "user", "content": "<runtime_context>tail</runtime_context>"},
+            ]
+        )
+        self.assertEqual([c["role"] for c in contents], ["user", "model", "user"])
+        self.assertEqual(contents[0]["parts"], [{"text": "u1"}, {"text": "u2"}])
+        self.assertEqual(contents[1]["parts"], [{"text": "a1"}, {"text": "a2"}])
+        self.assertEqual(contents[2]["parts"], [{"text": "<runtime_context>tail</runtime_context>"}])
 
     def test_gemini_uses_validated_or_any_function_calling(self) -> None:
         provider = GeminiProvider(

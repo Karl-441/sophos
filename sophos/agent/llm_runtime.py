@@ -24,6 +24,14 @@ ProviderResolver = Callable[[str], LLMProvider]
 ToolExecutor = Callable[[str, dict[str, Any]], Awaitable[Any]]
 ContextRefresher = Callable[[], Awaitable[str | None]]
 
+# (conversation_id, cache_key) -> last persisted message DB id written as cache checkpoint
+_last_cached_history_id: dict[tuple[int, str], int] = {}
+
+
+def reset_cache_checkpoints() -> None:
+    """Clear remembered per-conversation history cache checkpoints (used by tests)."""
+    _last_cached_history_id.clear()
+
 
 @dataclass(frozen=True, slots=True)
 class AgentTool:
@@ -43,6 +51,7 @@ class LLMWorkflowContext:
     provider_resolver: ProviderResolver
     tool_executor: ToolExecutor
     conversation_id: int | None = None
+    history_message_ids: tuple[int | None, ...] = ()
     context_refresher: ContextRefresher | None = None
     max_rounds_per_node: int = 10
     completion_tools: frozenset[str] = field(
@@ -126,20 +135,33 @@ class LLMNodeExecutor:
         schemas = [tool.schema for tool in selected_tools] + transition_tools
         transition_names = {tool["function"]["name"] for tool in transition_tools}
         allowed_action_names = {tool.name for tool in selected_tools}
-        request_options = ProviderRequestOptions(
-            tool_choice="required" if node.model.require_tool_call else "auto",
-            strict_tools=True,
-            cache=_cache_plan(node, run, self.context.conversation_id),
-        )
+        tool_choice = "required" if node.model.require_tool_call else "auto"
 
         max_rounds = node.model.max_tool_rounds or self.context.max_rounds_per_node
         renderer = self.context.system_prompt_renderer
         system_prompt = renderer(node) if renderer is not None else None
         for round_number in range(1, max_rounds + 1):
+            projected_messages = self.context.messages_for_node(node.node_id, run.workflow)
             request_messages = _with_node_instructions(
-                self.context.messages_for_node(node.node_id, run.workflow),
+                projected_messages,
                 node.instructions,
                 system_prompt=system_prompt,
+            )
+            cache_plan, latest_hist_id = _build_cache_plan(
+                node,
+                run,
+                conversation_id=self.context.conversation_id,
+                history_message_ids=self.context.history_message_ids,
+                had_leading_system=bool(
+                    projected_messages and projected_messages[0].get("role") == "system"
+                ),
+                request_len=len(request_messages),
+                round_number=round_number,
+            )
+            request_options = ProviderRequestOptions(
+                tool_choice=tool_choice,
+                strict_tools=True,
+                cache=cache_plan,
             )
             for retry_number in range(4):
                 try:
@@ -165,6 +187,13 @@ class LLMNodeExecutor:
                         exc_info=True,
                     )
                     await asyncio.sleep(delay)
+            if (
+                cache_plan is not None
+                and cache_plan.key
+                and self.context.conversation_id is not None
+                and latest_hist_id is not None
+            ):
+                _last_cached_history_id[(self.context.conversation_id, cache_plan.key)] = latest_hist_id
             assistant_message = deepcopy(response["message"])
             for index, call in enumerate(assistant_message.get("tool_calls") or []):
                 if not call.get("id"):
@@ -339,18 +368,61 @@ def _with_node_instructions(
     return projected
 
 
-def _cache_plan(node: NodeSpec, run: WorkflowRun, conversation_id: int | None) -> CachePlan | None:
-    if not node.cache.enabled:
-        return None
+def _cache_key(node: NodeSpec, run: WorkflowRun, conversation_id: int | None) -> str:
     components = [run.workflow.workflow_id, run.workflow.revision]
     if node.cache.scope in {"node", "conversation", "principal"}:
         components.append(node.node_id)
     if node.cache.scope == "conversation" and conversation_id is not None:
         components.append(str(conversation_id))
-    return CachePlan(
-        key=":".join(components),
+    return ":".join(components)
+
+
+def _build_cache_plan(
+    node: NodeSpec,
+    run: WorkflowRun,
+    *,
+    conversation_id: int | None,
+    history_message_ids: tuple[int | None, ...],
+    had_leading_system: bool,
+    request_len: int,
+    round_number: int,
+) -> tuple[CachePlan | None, int | None]:
+    if not node.cache.enabled:
+        return None, None
+    key = _cache_key(node, run, conversation_id)
+    offset = 0 if had_leading_system else 1
+    checkpoints: list[int] = []
+    latest_hist_id: int | None = None
+
+    if node.cache.cache_transcript_checkpoints and history_message_ids:
+        indexed_ids = [
+            (idx + offset, msg_id)
+            for idx, msg_id in enumerate(history_message_ids)
+            if msg_id is not None and (idx + offset) < request_len
+        ]
+        if indexed_ids:
+            if conversation_id is not None:
+                prev_id = _last_cached_history_id.get((conversation_id, key))
+                if prev_id is not None:
+                    for req_idx, msg_id in indexed_ids:
+                        if msg_id == prev_id:
+                            checkpoints.append(req_idx)
+                            break
+            last_idx, latest_hist_id = indexed_ids[-1]
+            if last_idx not in checkpoints:
+                checkpoints.append(last_idx)
+
+    if node.cache.cache_transcript_checkpoints and round_number >= 2 and request_len > 1:
+        tail_idx = request_len - 1
+        if tail_idx not in checkpoints:
+            checkpoints.append(tail_idx)
+
+    plan = CachePlan(
+        key=key,
         preferred_ttl_seconds=node.cache.preferred_ttl_seconds,
+        message_checkpoints=tuple(checkpoints),
     )
+    return plan, latest_hist_id
 
 
 def _parse_arguments(raw: Any) -> tuple[dict[str, Any], bool]:

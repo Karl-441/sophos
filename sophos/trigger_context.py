@@ -81,7 +81,13 @@ def render_line(row: dict[str, Any], self_user_id: int) -> str:
 
 async def load_rows(store: MessageStore, conversation_id: int) -> list[dict[str, Any]]:
     limit = int(runtime_config.get("trigger_eval_context_limit", 20))
-    return await store.get_recent(conversation_id=conversation_id, limit=limit)
+    high_limit = max(limit, round(limit * 2.5))
+    return await store.get_recent(
+        conversation_id=conversation_id,
+        limit=limit,
+        anchor_scope="trigger",
+        high_limit=high_limit,
+    )
 
 
 def pending_rows(rows: list[dict[str, Any]], *, since_id: int, self_user_id: int) -> list[dict[str, Any]]:
@@ -109,14 +115,12 @@ def build_trigger_context(
     )
 
 
-async def persona_values(
+async def static_persona_values(
     memory_store: MemoryStore | None,
-    embedding: EmbeddingProvider | None,
     *,
     conversation_id: int,
-    query: str,
 ) -> dict[str, str]:
-    """trigger.persona 模板变量：档案原样；相关记忆仅在模板引用时检索，低于阈值不附。"""
+    """构建会话内跨轮稳定的 trigger.persona 变量（不含每次检索变化的记忆）。"""
     values = {"nickname": bot_name(), "profile_self": _EMPTY, "profile_context": _EMPTY, "memories": ""}
     if memory_store is None:
         return values
@@ -125,11 +129,21 @@ async def persona_values(
         values["profile_context"] = await memory_store.get_profile_context("conversation", conversation_id) or _EMPTY
     except Exception:
         logger.warning("Trigger profile lookup failed", exc_info=True)
+    return values
 
-    used, _ = prompts.references(prompts.get("trigger.persona"))
+
+async def retrieve_trigger_memories(
+    memory_store: MemoryStore | None,
+    embedding: EmbeddingProvider | None,
+    *,
+    query: str,
+) -> str:
+    """按相似度阈值检索与待判断消息相关的长期记忆（置于尾部，避免破坏 system 缓存）。"""
+    if memory_store is None or embedding is None or not query.strip():
+        return ""
     limit = int(runtime_config.get("trigger_memory_limit", 3))
-    if "memories" not in used or embedding is None or limit <= 0 or not query.strip():
-        return values
+    if limit <= 0:
+        return ""
     try:
         vec = await embedding.embed_single(query[:1000])
         hits = await memory_store.search_similar(
@@ -139,8 +153,23 @@ async def persona_values(
         )
     except Exception:
         logger.warning("Trigger memory search failed", exc_info=True)
-        return values
-    values["memories"] = "\n".join(
+        return ""
+    return "\n".join(
         f"- [{m['created_at'].strftime('%Y-%m-%d') if m.get('created_at') else '?'}] {m['content']}" for m in hits
     )
+
+
+async def persona_values(
+    memory_store: MemoryStore | None,
+    embedding: EmbeddingProvider | None,
+    *,
+    conversation_id: int,
+    query: str,
+) -> dict[str, str]:
+    """trigger.persona 模板变量：档案原样；相关记忆仅在模板引用时检索，低于阈值不附。"""
+    values = await static_persona_values(memory_store, conversation_id=conversation_id)
+    used, _ = prompts.references(prompts.get("trigger.persona"))
+    if "memories" not in used:
+        return values
+    values["memories"] = await retrieve_trigger_memories(memory_store, embedding, query=query)
     return values

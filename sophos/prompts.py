@@ -73,12 +73,12 @@ RUNTIME_VARIABLES: dict[str, str] = {
     "master_users": "Master 用户列表",
     "identity_context": "完整内部身份块",
     "message_format": "上下文消息格式说明",
-    "runtime_context": "时间、身份与消息格式的完整运行时块",
+    "runtime_context": "静态会话身份、时区与消息格式说明（时间与当前用户自动在历史末尾注入）",
 }
 
 NODE_VARIABLES: dict[str, str] = {
     **RUNTIME_VARIABLES,
-    "context_blocks": "档案、联想记忆与最近动态；未引用时自动追加在末尾",
+    "context_blocks": "会话静态核心档案（自我与当前会话）；未引用时自动追加在末尾",
 }
 
 _DEFAULT_SYSTEM = """\

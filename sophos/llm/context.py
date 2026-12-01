@@ -7,7 +7,6 @@
 通过 settings.llm_flatten_context 开关切换。
 
 跨 context 背景注入（settings.cross_context_mode）：
-- "system"：最近一条 cross_context 背景追加到 system prompt
 - "inline"：每条带 background 的 Sophos 消息附带背景信息
 - "off"：不注入
 """
@@ -46,6 +45,22 @@ async def build_chat_context(
     return messages
 
 
+def build_messages_from_rows(
+    rows: list[dict[str, Any]],
+    system_prompt: str,
+) -> tuple[list[Message], int, tuple[int | None, ...]]:
+    """将已加载的消息行构建为 LLM messages、可见游标及对应的消息 ID 序列。"""
+    visible_cursor = max((int(row["id"]) for row in rows), default=0)
+    inline_bg = runtime_config.get("cross_context_mode") != "off"
+    if runtime_config.get("llm_flatten_context"):
+        messages = _build_flat(rows, system_prompt, inline_bg=inline_bg)
+        history_ids: tuple[int | None, ...] = (None, visible_cursor if rows else None)
+    else:
+        messages = _build_multi_turn(rows, system_prompt, inline_bg=inline_bg)
+        history_ids = (None, *(int(row["id"]) for row in rows))
+    return messages, visible_cursor, history_ids
+
+
 async def build_chat_context_snapshot(
     store: MessageStore,
     *,
@@ -57,21 +72,7 @@ async def build_chat_context_snapshot(
         conversation_id=conversation_id,
         include_co_account=runtime_config.get("include_co_account_in_context"),
     )
-    visible_cursor = max((int(row["id"]) for row in rows), default=0)
-
-    # system 模式：查询最近一条 cross_context 背景，追加到 system prompt
-    mode = runtime_config.get("cross_context_mode")
-    if mode == "system":
-        bg_row = await store.get_cross_context_background(
-            conversation_id=conversation_id,
-        )
-        if bg_row is not None:
-            system_prompt = system_prompt + _format_bg_for_system(bg_row)
-
-    if runtime_config.get("llm_flatten_context"):
-        messages = _build_flat(rows, system_prompt, inline_bg=(mode == "inline"))
-    else:
-        messages = _build_multi_turn(rows, system_prompt, inline_bg=(mode == "inline"))
+    messages, visible_cursor, _ = build_messages_from_rows(rows, system_prompt)
     return messages, visible_cursor
 
 
@@ -276,26 +277,6 @@ def _image_label(img: dict[str, Any], *, brief: int | None = None) -> str:
         desc = " ".join(desc.split())
         return _label("图片", desc[:brief] + "…" if len(desc) > brief else desc)
     return _label(f"图片({img['hash']})" if img.get("hash") else "图片", desc)
-
-
-def _format_bg_for_system(bg_row: dict[str, Any]) -> str:
-    """将 cross_context 背景格式化为 system prompt 追加段落。"""
-    extra = bg_row.get("extra") or {}
-    if isinstance(extra, str):
-        extra = json.loads(extra)
-    cc = extra.get("cross_context", {})
-    summary = cc.get("summary", "")
-    source_type = cc.get("source_type", "unknown")
-    source_id = cc.get("source_id", "")
-    ts = format_timestamp(bg_row)
-
-    type_label = "群聊" if source_type == "group" else "私聊"
-    return (
-        f"\n---\n"
-        f"[跨对话背景] 最近一次跨 context 对话来自{type_label} {source_id}"
-        f"（{ts}）：{summary}\n"
-        f"如需查看原始对话，可使用 query_messages 工具。"
-    )
 
 
 def _maybe_append_inline_bg(content: str, row: dict[str, Any]) -> str:

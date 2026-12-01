@@ -178,8 +178,19 @@ class OpenAICompatProvider(LLMProvider):
         elif options.tool_choice == "none":
             payload["tool_choice"] = "none"
 
-        if options.cache and options.cache.enabled and options.cache.key:
-            payload["prompt_cache_key"] = options.cache.key
+        if options.cache and options.cache.enabled:
+            if options.cache.key:
+                payload["prompt_cache_key"] = options.cache.key
+            retention = self._request_policy.cache_retention
+            if (
+                retention is None
+                and (options.cache.preferred_ttl_seconds or 0) >= 3600
+                and self._request_policy.allowed_body_parameters is not None
+                and "prompt_cache_retention" in self._request_policy.allowed_body_parameters
+            ):
+                retention = "24h"
+            if retention:
+                payload["prompt_cache_retention"] = retention
 
         if self._extra_body:
             payload.update(self._extra_body)
@@ -209,6 +220,8 @@ class OpenAICompatProvider(LLMProvider):
         use_stream = self._stream and self._request_policy.allows("stream")
         if use_stream:
             payload["stream"] = True
+            if self._request_policy.allows("stream_options"):
+                payload.setdefault("stream_options", {"include_usage": True})
             logger.debug(
                 "LLM request (stream): model=%s, messages=%d, tools=%s",
                 self._model,

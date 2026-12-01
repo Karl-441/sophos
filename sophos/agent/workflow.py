@@ -46,7 +46,7 @@ class ContextPolicy:
 @dataclass(frozen=True, slots=True)
 class CachePolicy:
     enabled: bool = True
-    scope: Literal["workflow", "node", "conversation", "principal"] = "node"
+    scope: Literal["workflow", "node", "conversation", "principal"] = "conversation"
     preferred_ttl_seconds: int | None = None
     cache_transcript_checkpoints: bool = True
 

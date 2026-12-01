@@ -13,6 +13,7 @@ from sophos.agent import (
     WorkflowRun,
     collector_actor_workflow,
 )
+from sophos.agent.llm_runtime import reset_cache_checkpoints
 from sophos.llm.anthropic import AnthropicProvider
 from sophos.llm.gemini import GeminiProvider
 from sophos.llm.openai_compat import OpenAICompatProvider
@@ -233,7 +234,64 @@ class LLMWorkflowRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(gemini_messages[-2]["parts"][0]["functionCall"]["name"], "query_messages")
         options = actor.calls[0]["request_options"]
         self.assertEqual(options.tool_choice, "required")
-        self.assertEqual(options.cache.key, "collector-actor:1:actor")
+        self.assertEqual(options.cache.key, "collector-actor:1:actor:7")
+
+    async def test_history_cache_checkpoints_bridge_runs_and_tool_loops(self) -> None:
+        reset_cache_checkpoints()
+        # Run 1: collector does 2 rounds (query_messages -> complete_collection), actor does 1 round
+        collector_r1 = FakeProvider(
+            [
+                tool_response("query_messages", {}, "r1-read"),
+                tool_response("complete_collection", {}, "r1-done"),
+            ]
+        )
+        actor_r1 = FakeProvider([tool_response("send_message", {"text": "ok"}, "r1-send")])
+
+        async def execute(name: str, params: dict[str, Any]) -> dict[str, Any]:
+            return {"status": "ok"}
+
+        ctx1 = LLMWorkflowContext(
+            messages=[
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "h1"},
+                {"role": "user", "content": "h2"},
+                {"role": "user", "content": "<runtime_context>t1</runtime_context>"},
+            ],
+            history_message_ids=(None, 101, 102),
+            tools=(agent_tool("query_messages", "input"), agent_tool("send_message", "output")),
+            provider_resolver=lambda slot: collector_r1 if slot == "collector" else actor_r1,
+            tool_executor=execute,
+            conversation_id=42,
+        )
+        await WorkflowEngine({"llm": LLMNodeExecutor(ctx1)}).run(
+            WorkflowRun(collector_actor_workflow(), Transcript(), conversation_id=42)
+        )
+        # Round 1 checkpoints stop at persisted history (index 2), excluding <runtime_context> (index 3)
+        self.assertEqual(collector_r1.calls[0]["request_options"].cache.message_checkpoints, (2,))
+        # Round 2 adds the latest tool result at the tail (index 5)
+        self.assertEqual(collector_r1.calls[1]["request_options"].cache.message_checkpoints, (2, 5))
+
+        # Run 2: 25 new messages arrive; checkpoints include both Run 1's #102 (index 2) and new #127 (index 27)
+        collector_r2 = FakeProvider([tool_response("complete_collection", {}, "r2-done")])
+        actor_r2 = FakeProvider([tool_response("send_message", {"text": "ok2"}, "r2-send")])
+        new_msgs = [{"role": "user", "content": f"h{i}"} for i in range(1, 28)]
+        ctx2 = LLMWorkflowContext(
+            messages=[
+                {"role": "system", "content": "sys"},
+                *new_msgs,
+                {"role": "user", "content": "<runtime_context>t2</runtime_context>"},
+            ],
+            history_message_ids=(None, *range(101, 128)),
+            tools=(agent_tool("query_messages", "input"), agent_tool("send_message", "output")),
+            provider_resolver=lambda slot: collector_r2 if slot == "collector" else actor_r2,
+            tool_executor=execute,
+            conversation_id=42,
+        )
+        await WorkflowEngine({"llm": LLMNodeExecutor(ctx2)}).run(
+            WorkflowRun(collector_actor_workflow(), Transcript(), conversation_id=42)
+        )
+        self.assertEqual(collector_r2.calls[0]["request_options"].cache.message_checkpoints, (2, 27))
+        self.assertEqual(actor_r2.calls[0]["request_options"].cache.message_checkpoints, (2, 27))
 
     async def test_actor_can_return_to_collector_and_failed_send_does_not_complete(self) -> None:
         first_collection = tool_response("complete_collection", {}, "handover-1")

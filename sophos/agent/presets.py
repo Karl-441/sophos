@@ -35,7 +35,7 @@ def collector_actor_workflow() -> WorkflowDefinition:
                 ),
                 model=ModelPolicy(slot="collector", require_tool_call=True),
                 tools=ToolPolicy(include_categories=("input",), exclude_names=("generate_image",)),
-                cache=CachePolicy(scope="node"),
+                cache=CachePolicy(scope="conversation"),
                 input_ports=(PortSpec("initial"), PortSpec("follow_up")),
                 output_ports=(
                     PortSpec(
@@ -56,7 +56,7 @@ def collector_actor_workflow() -> WorkflowDefinition:
                 ),
                 model=ModelPolicy(slot="default", require_tool_call=True),
                 tools=ToolPolicy(include_categories=("output",)),
-                cache=CachePolicy(scope="node"),
+                cache=CachePolicy(scope="conversation"),
                 input_ports=(PortSpec("collected"),),
                 output_ports=(
                     PortSpec(

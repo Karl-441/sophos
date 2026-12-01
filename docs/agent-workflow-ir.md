@@ -56,13 +56,13 @@ Provider 返回的 cache read/write token 与原生 usage 会进入统一 `Usage
 
 ## Prompt cache
 
-工作流节点声明 provider-neutral `CachePolicy`，编译为 `CachePlan`：
+工作流节点声明 provider-neutral `CachePolicy`（默认 `scope="conversation"`），编译为带检查点下标的 `CachePlan`：
 
-- OpenAI-compatible 使用稳定 `prompt_cache_key`；
-- Anthropic 使用 ephemeral `cache_control`，可请求 1 小时 TTL；
-- Gemini GenerateContent 依赖其隐式缓存，并从 `cachedContentTokenCount` 读取命中量。显式 CachedContent 需要独立生命周期管理，暂不伪装成通用 key。
+- OpenAI-compatible 使用按会话与节点隔离的稳定 `prompt_cache_key`，可选支持 `prompt_cache_retention`；
+- Anthropic 将连续同角色消息合并为独立 content block 数组，并在 `system`、上次已缓存历史末尾、本次持久化历史末尾及多轮工具末尾设置最多 4 个显式 `cache_control` 断点；
+- Gemini GenerateContent 合并连续同角色 `parts` 并依赖稳定长前缀触发隐式缓存，从 `cachedContentTokenCount` 读取命中量。
 
-system prompt 与节点指令保持在请求前缀，动态消息和工具历史排在其后。不同节点使用不同 cache key，避免 collector/actor 的工具集与指令互相污染缓存。
+静态人设、节点指令、静态会话身份与核心档案保持在 `system` 前缀；持久化聊天历史采用高低水位锚定窗口（如 80~120 条）纯追加增长；当前时间、触发用户、匹配群友档案、联想记忆与跨群最近动态作为瞬态 `<runtime_context>` 块置于持久化历史之后、本轮工具调用之前，避免跨轮污染前缀。
 
 ## Provider 请求策略
 

@@ -7,6 +7,7 @@ IDs are accepted only together with an adapter binding and conversation.
 from __future__ import annotations
 
 import json
+import time
 from datetime import UTC, datetime
 from typing import Any
 
@@ -14,6 +15,29 @@ import asyncpg
 
 from sophos import runtime_config
 from sophos.platform import MessageEvent
+
+DEFAULT_WINDOW_IDLE_TTL_SECONDS = 1800.0
+
+# (scope, conversation_id) -> (anchor_message_id, last_used_monotonic)
+_window_anchors: dict[tuple[str, int], tuple[int, float]] = {}
+
+
+def reset_window_anchors() -> None:
+    """Clear in-memory context window anchors (used by tests)."""
+    _window_anchors.clear()
+
+
+def _resolve_watermarks(base_limit: int, high_limit: int | None = None) -> tuple[int, int]:
+    """Derive (low_watermark, high_watermark) centered around base_limit when high_limit is omitted."""
+    if high_limit is not None:
+        low = max(1, base_limit)
+        return low, max(low, high_limit)
+    if base_limit < 10:
+        low = max(1, base_limit)
+        return low, low
+    low = max(1, round(base_limit * 0.8))
+    high = max(low, round(base_limit * 1.2))
+    return low, high
 
 _MESSAGE_COLUMNS = """
     m.*,
@@ -276,8 +300,60 @@ class MessageStore:
         )
         return [dict(row) for row in rows]
 
-    async def get_recent(self, *, conversation_id: int, limit: int) -> list[dict[str, Any]]:
+    async def get_recent(
+        self,
+        *,
+        conversation_id: int,
+        limit: int,
+        anchor_scope: str | None = None,
+        high_limit: int | None = None,
+        idle_ttl: float = DEFAULT_WINDOW_IDLE_TTL_SECONDS,
+    ) -> list[dict[str, Any]]:
         """最近消息（升序），不受 pending 边界限制，识别中的消息也会返回。"""
+        if not anchor_scope:
+            rows = await self._pool.fetch(
+                f"""
+                SELECT {_MESSAGE_COLUMNS}
+                FROM messages m
+                LEFT JOIN user_identities i ON i.id = m.sender_identity_id
+                LEFT JOIN users u ON u.id = i.user_id
+                JOIN conversations c ON c.id = m.conversation_id
+                WHERE m.conversation_id = $1
+                ORDER BY m.id DESC LIMIT $2
+                """,
+                conversation_id,
+                limit,
+            )
+            return [dict(row) for row in reversed(rows)]
+
+        low, high = _resolve_watermarks(limit, high_limit)
+        key = (anchor_scope, conversation_id)
+        now = time.monotonic()
+        entry = _window_anchors.get(key)
+        anchor_id = entry[0] if entry is not None and (now - entry[1]) <= idle_ttl else None
+
+        if anchor_id is not None:
+            rows = await self._pool.fetch(
+                f"""
+                SELECT {_MESSAGE_COLUMNS}
+                FROM messages m
+                LEFT JOIN user_identities i ON i.id = m.sender_identity_id
+                LEFT JOIN users u ON u.id = i.user_id
+                JOIN conversations c ON c.id = m.conversation_id
+                WHERE m.conversation_id = $1 AND m.id >= $2
+                ORDER BY m.id DESC LIMIT $3
+                """,
+                conversation_id,
+                anchor_id,
+                high + 1,
+            )
+            ordered = [dict(row) for row in reversed(rows)]
+            if ordered:
+                if len(ordered) > high:
+                    ordered = ordered[-low:]
+                _window_anchors[key] = (int(ordered[0]["id"]), now)
+                return ordered
+
         rows = await self._pool.fetch(
             f"""
             SELECT {_MESSAGE_COLUMNS}
@@ -289,9 +365,12 @@ class MessageStore:
             ORDER BY m.id DESC LIMIT $2
             """,
             conversation_id,
-            limit,
+            low,
         )
-        return [dict(row) for row in reversed(rows)]
+        ordered = [dict(row) for row in reversed(rows)]
+        if ordered:
+            _window_anchors[key] = (int(ordered[0]["id"]), now)
+        return ordered
 
     async def get_last_outbound(self, *, conversation_id: int) -> dict[str, Any] | None:
         """当前会话中 Sophos 最近一次发出的消息。"""
@@ -315,10 +394,74 @@ class MessageStore:
         conversation_id: int,
         limit: int | None = None,
         include_co_account: bool = True,
+        anchor_scope: str | None = "chat",
+        high_limit: int | None = None,
+        idle_ttl: float = DEFAULT_WINDOW_IDLE_TTL_SECONDS,
     ) -> list[dict[str, Any]]:
-        max_messages = limit or runtime_config.get("max_context_messages")
+        base_messages = limit or runtime_config.get("max_context_messages")
         source_filter = "" if include_co_account else "AND m.source != 'co_account'"
         pending_source_filter = "" if include_co_account else "AND p.source != 'co_account'"
+
+        if not anchor_scope:
+            rows = await self._pool.fetch(
+                f"""
+                WITH boundary AS (
+                    SELECT MIN(p.id) AS pending_id FROM messages p
+                    WHERE p.conversation_id = $1
+                      AND p.enrichment_status IN ('pending', 'streaming')
+                      {pending_source_filter}
+                )
+                SELECT {_MESSAGE_COLUMNS}
+                FROM messages m
+                CROSS JOIN boundary b
+                LEFT JOIN user_identities i ON i.id = m.sender_identity_id
+                LEFT JOIN users u ON u.id = i.user_id
+                JOIN conversations c ON c.id = m.conversation_id
+                WHERE m.conversation_id = $1 {source_filter}
+                  AND (b.pending_id IS NULL OR m.id < b.pending_id)
+                ORDER BY m.id DESC LIMIT $2
+                """,
+                conversation_id,
+                base_messages,
+            )
+            return [dict(row) for row in reversed(rows)]
+
+        low, high = _resolve_watermarks(base_messages, high_limit)
+        key = (anchor_scope, conversation_id)
+        now = time.monotonic()
+        entry = _window_anchors.get(key)
+        anchor_id = entry[0] if entry is not None and (now - entry[1]) <= idle_ttl else None
+
+        if anchor_id is not None:
+            rows = await self._pool.fetch(
+                f"""
+                WITH boundary AS (
+                    SELECT MIN(p.id) AS pending_id FROM messages p
+                    WHERE p.conversation_id = $1
+                      AND p.enrichment_status IN ('pending', 'streaming')
+                      {pending_source_filter}
+                )
+                SELECT {_MESSAGE_COLUMNS}
+                FROM messages m
+                CROSS JOIN boundary b
+                LEFT JOIN user_identities i ON i.id = m.sender_identity_id
+                LEFT JOIN users u ON u.id = i.user_id
+                JOIN conversations c ON c.id = m.conversation_id
+                WHERE m.conversation_id = $1 AND m.id >= $2 {source_filter}
+                  AND (b.pending_id IS NULL OR m.id < b.pending_id)
+                ORDER BY m.id DESC LIMIT $3
+                """,
+                conversation_id,
+                anchor_id,
+                high + 1,
+            )
+            ordered = [dict(row) for row in reversed(rows)]
+            if ordered:
+                if len(ordered) > high:
+                    ordered = ordered[-low:]
+                _window_anchors[key] = (int(ordered[0]["id"]), now)
+                return ordered
+
         rows = await self._pool.fetch(
             f"""
             WITH boundary AS (
@@ -338,9 +481,12 @@ class MessageStore:
             ORDER BY m.id DESC LIMIT $2
             """,
             conversation_id,
-            max_messages,
+            low,
         )
-        return [dict(row) for row in reversed(rows)]
+        ordered = [dict(row) for row in reversed(rows)]
+        if ordered:
+            _window_anchors[key] = (int(ordered[0]["id"]), now)
+        return ordered
 
     async def query_by_time_range(
         self,

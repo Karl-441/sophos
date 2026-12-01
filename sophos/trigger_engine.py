@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 from sophos import observability, prompts, runtime_config, trigger_context
 from sophos.agent.runs import get_run_tracker
 from sophos.enrichment import get_enrichment_registry
+from sophos.llm.provider import CachePlan, ProviderRequestOptions
 
 if TYPE_CHECKING:
     from sophos.pipeline import PipelineContext
@@ -326,22 +327,43 @@ class TriggerEngine:
             return "irrelevant"
         cs.last_eval_id = tc.latest_id
 
-        # system：persona（含档案 / 记忆变量）+ 判断规则与输出格式
-        values = await trigger_context.persona_values(
-            ctx.state.get("memory_store"),
-            await self._embedding_provider(ctx),
+        # system 保持跨轮静态：persona（仅静态档案变量）+ 常规评估规则
+        memory_store = ctx.state.get("memory_store")
+        values = await trigger_context.static_persona_values(
+            memory_store,
             conversation_id=ctx.conversation_id,
-            query=tc.query,
         )
         persona = prompts.render("trigger.persona", values).text.strip()
-        fmt = prompts.get("trigger.waiting_format" if waiting else "trigger.eval_format")
-        system_prompt = f"{persona}\n\n---\n\n{fmt}" if persona else fmt
-        logger.debug("Trigger eval prompt for %s:\n%s\n=====\n%s", key, system_prompt, tc.text)
+        eval_fmt = prompts.get("trigger.eval_format")
+        system_prompt = f"{persona}\n\n---\n\n{eval_fmt}" if persona else eval_fmt
 
+        # 动态项（相关记忆、等待续写重评说明）仅在存在时作为尾部块追加，不污染前缀缓存
+        tail_parts: list[str] = []
+        used_vars, _ = prompts.references(prompts.get("trigger.persona"))
+        if "memories" in used_vars:
+            memories = await trigger_context.retrieve_trigger_memories(
+                memory_store,
+                await self._embedding_provider(ctx),
+                query=tc.query,
+            )
+            if memories:
+                tail_parts.append(f"[相关记忆]\n{memories}")
+        if waiting:
+            tail_parts.append(f"[续写重评]\n{prompts.get('trigger.waiting_format')}")
+
+        chat_block = tc.text + "\n"
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": system_prompt},
-            {"role": "user", "content": tc.text},
+            {"role": "user", "content": chat_block},
         ]
+        if tail_parts:
+            tail_block = "---\n" + "\n\n".join(tail_parts)
+            messages.append({"role": "user", "content": tail_block})
+        logger.debug("Trigger eval prompt for %s:\n%s\n=====\n%s", key, system_prompt, chat_block)
+
+        request_options = ProviderRequestOptions(
+            cache=CachePlan(key=f"trigger:{ctx.conversation_id}"),
+        )
 
         max_tokens = int(runtime_config.get("trigger_eval_max_tokens", 64))
         temperature = float(runtime_config.get("trigger_eval_temperature", 0.0))
@@ -357,6 +379,7 @@ class TriggerEngine:
                 slot="trigger",
                 temperature=temperature,
                 max_tokens=max_tokens,
+                request_options=request_options,
             )
         except Exception:
             await observability.update_trigger(

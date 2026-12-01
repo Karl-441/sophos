@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, patch
 
 from sophos import runtime_config, vision
 from sophos.enrichment import EnrichmentRegistry
-from sophos.llm.provider import ChatResponse, FirstTokenCallback, LLMProvider, Message
+from sophos.llm.provider import ChatResponse, FirstTokenCallback, LLMProvider, Message, ProviderRequestOptions
 from sophos.vision import VisionGenerationTimeoutError, describe_image, process_image_segment
 
 
@@ -21,8 +21,9 @@ class _FakeVisionProvider(LLMProvider):
         temperature: float | None = None,
         max_tokens: int | None = None,
         on_first_token: FirstTokenCallback | None = None,
+        request_options: ProviderRequestOptions | None = None,
     ) -> ChatResponse:
-        del messages, tools, temperature, max_tokens
+        del messages, tools, temperature, max_tokens, request_options
         try:
             await asyncio.sleep(self.first_token_delay)
             if on_first_token is not None:

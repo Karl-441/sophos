@@ -11,6 +11,7 @@ class PipelineFailureTests(unittest.IsolatedAsyncioTestCase):
         ctx.message.conversation.kind = ConversationKind.GROUP
         ctx.message_service.send_message = AsyncMock()
         ctx.adapter.capabilities = frozenset()
+        ctx.store.get_context.return_value = []
         ctx.store.get_recent_global.return_value = []
         pool = AsyncMock()
         pool.fetch.return_value = []
@@ -20,7 +21,6 @@ class PipelineFailureTests(unittest.IsolatedAsyncioTestCase):
             observability.scope(conversation_id=42, response=trace),
             patch.object(pipeline, "get_pool", return_value=pool),
             patch.object(pipeline, "build_prompt_values", new=AsyncMock(return_value={})),
-            patch.object(pipeline, "build_chat_context_snapshot", new=AsyncMock(return_value=([], 0))),
             patch.object(pipeline, "_load_tool_disabled_state", new=AsyncMock()),
             patch("sophos.user_policy._ensure_cache", new=AsyncMock(return_value={})),
             patch("sophos.permission.get_tool_whitelist", new=AsyncMock(return_value=None)),
