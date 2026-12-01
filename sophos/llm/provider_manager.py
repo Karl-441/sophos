@@ -6,6 +6,7 @@
 - 模型列表拉取与缓存
 """
 
+import asyncio
 import json
 import logging
 import re
@@ -27,10 +28,22 @@ logger = logging.getLogger(__name__)
 
 
 _VALID_API_TYPES = {"openai", "gemini", "anthropic"}
+_GEMINI_VERSION_SUFFIX_RE = re.compile(r"/v\d+(?:(?:alpha|beta)\d*)?$")
+_OPENAI_VERSION_SUFFIX_RE = re.compile(r"/v\d+(?:(?:alpha|beta)\d*)?(?:/openai)?$")
+
+
+def normalize_gemini_base_url(url: str) -> str:
+    """规范化 Gemini Base URL：去尾部斜杠，无显式版本后缀时补齐标准 /v1beta。"""
+    stripped = url.strip().rstrip("/")
+    if not stripped:
+        return ""
+    if _GEMINI_VERSION_SUFFIX_RE.search(stripped):
+        return stripped
+    return f"{stripped}/v1beta"
 
 
 def _normalize_base_urls(raw: Any) -> dict[str, str]:
-    """清理 base_urls：JSON 字符串自动解析，去空值/首尾空白，只保留合法 API 类型。"""
+    """清理 base_urls：JSON 字符串自动解析，去空值/首尾空白，规范化各 API URL。"""
     if isinstance(raw, str):
         raw = json.loads(raw)
     if not isinstance(raw, dict):
@@ -39,27 +52,36 @@ def _normalize_base_urls(raw: Any) -> dict[str, str]:
     for key, value in raw.items():
         if key not in _VALID_API_TYPES or not isinstance(value, str):
             continue
-        stripped = value.strip()
-        if stripped:
-            normalized[key] = stripped
+        stripped = value.strip().rstrip("/")
+        if not stripped:
+            continue
+        if key == "gemini":
+            stripped = normalize_gemini_base_url(stripped)
+        elif key == "anthropic":
+            stripped = stripped.removesuffix("/v1")
+        normalized[key] = stripped
     return normalized
 
 
 def resolve_base_url(base_urls: Any, api_type: str) -> str:
     """从 base_urls 字典解析出指定 api_type 的 base URL。
 
-    优先级：
-    1. 有显式 per-type URL → 直接用
-    2. 从 openai URL 推导：去掉尾部 /v\\d+(beta\\d*)?
+    规范约定：
+    - openai:    含版本路径（如 https://api.openai.com/v1）
+    - gemini:    含版本路径（如 https://generativelanguage.googleapis.com/v1beta）
+    - anthropic: 不含 /v1（如 https://api.anthropic.com，请求时拼 /v1/messages）
     """
     base_urls = _normalize_base_urls(base_urls)
-    explicit_url = base_urls.get(api_type, "").rstrip("/")
+    explicit_url = base_urls.get(api_type, "")
     if explicit_url:
         return explicit_url
-    openai_url = base_urls.get("openai", "").rstrip("/")
+    openai_url = base_urls.get("openai", "")
     if api_type == "openai" or not openai_url:
         return openai_url
-    return re.sub(r"/v\d+(?:beta\d*)?$", "", openai_url)
+    root = _OPENAI_VERSION_SUFFIX_RE.sub("", openai_url)
+    if api_type == "gemini":
+        return normalize_gemini_base_url(root)
+    return root
 
 
 class ProviderManager:
@@ -658,10 +680,60 @@ class ProviderManager:
 
     # ── 模型列表 ─────────────────────────────────────────────
 
-    async def fetch_models(self, alias: str) -> list[str] | str:
-        """从 provider 的 /v1/models 拉取模型列表，更新 DB 缓存。
+    @staticmethod
+    async def _fetch_endpoint_models(
+        session: aiohttp.ClientSession,
+        api_type: str,
+        base_url: str,
+        api_key: str,
+    ) -> tuple[str, list[str] | None, str | None]:
+        """按指定 API 官方格式拉取模型列表，返回 (api_type, models, error)。"""
+        base = base_url.rstrip("/")
+        if api_type == "openai":
+            url = f"{base}/models"
+            headers = {"Authorization": f"Bearer {api_key}"}
+        elif api_type == "anthropic":
+            url = f"{base}/v1/models?limit=1000"
+            headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01"}
+        elif api_type == "gemini":
+            url = f"{base}/models?pageSize=1000"
+            headers = {"x-goog-api-key": api_key}
+        else:
+            return api_type, None, f"不支持的 API 类型: {api_type}"
 
-        返回模型名列表，或错误信息字符串。
+        try:
+            async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                if resp.status != 200:
+                    body = await resp.text()
+                    return api_type, None, f"({resp.status}) {body[:160]}"
+                data = await resp.json(content_type=None)
+        except Exception as exc:
+            return api_type, None, str(exc) or type(exc).__name__
+
+        if not isinstance(data, dict):
+            return api_type, None, "响应不是 JSON 对象"
+
+        if api_type == "gemini" and isinstance(data.get("models"), list):
+            models = [
+                str(item["name"]).removeprefix("models/").strip()
+                for item in data["models"]
+                if isinstance(item, dict) and item.get("name")
+            ]
+        elif isinstance(data.get("data"), list):
+            models = [
+                str(item["id"]).strip()
+                for item in data["data"]
+                if isinstance(item, dict) and item.get("id")
+            ]
+        else:
+            return api_type, None, "响应缺少模型列表字段"
+
+        return api_type, [m for m in models if m], None
+
+    async def fetch_models(self, alias: str) -> list[str] | str:
+        """并发请求该 provider 所有已配置 URL 的官方模型列表接口，合并去重后更新 DB。
+
+        只要至少一个接口成功即合并入库；全部失败时汇总返回错误信息。
         """
         row = await self._pool.fetchrow(
             "SELECT base_urls, api_key FROM llm_providers WHERE alias = $1",
@@ -671,26 +743,38 @@ class ProviderManager:
             return f"provider '{alias}' 不存在"
 
         fm_base_urls = _normalize_base_urls(row.get("base_urls"))
-        openai_url = fm_base_urls.get("openai", "").rstrip("/")
-        if not openai_url:
-            return f"provider '{alias}' 未配置 OpenAI Base URL，无法拉取 /models"
-        url = openai_url + "/models"
-        headers = {
-            "Authorization": f"Bearer {row['api_key']}",
-        }
-        try:
-            async with (
-                aiohttp.ClientSession() as session,
-                session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as resp,
-            ):
-                if resp.status != 200:
-                    body = await resp.text()
-                    return f"拉取失败 ({resp.status}): {body[:200]}"
-                data = await resp.json()
-        except Exception as e:
-            return f"拉取失败: {e}"
+        targets = [
+            (api_type, fm_base_urls[api_type])
+            for api_type in ("openai", "anthropic", "gemini")
+            if fm_base_urls.get(api_type)
+        ]
+        if not targets:
+            return f"provider '{alias}' 未配置任何 Base URL，无法拉取模型列表"
 
-        model_ids = sorted(item["id"] for item in data.get("data", []))
+        api_key = row["api_key"]
+        async with aiohttp.ClientSession() as session:
+            outcomes = await asyncio.gather(
+                *(
+                    self._fetch_endpoint_models(session, api_type, url, api_key)
+                    for api_type, url in targets
+                )
+            )
+
+        collected: set[str] = set()
+        errors: list[str] = []
+        succeeded = 0
+        for api_type, models, err in outcomes:
+            if models is not None:
+                succeeded += 1
+                collected.update(models)
+            elif err:
+                errors.append(f"{api_type}: {err}")
+                logger.debug("fetch_models partial failure for %s (%s): %s", alias, api_type, err)
+
+        if succeeded == 0:
+            return f"拉取失败 — {'; '.join(errors)}"
+
+        model_ids = sorted(collected)
         models_json = json.dumps(model_ids, ensure_ascii=False)
         await self._pool.execute(
             "UPDATE llm_providers SET models = $1::jsonb WHERE alias = $2",

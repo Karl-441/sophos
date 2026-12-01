@@ -105,6 +105,14 @@ function providerLabel(apiType: ApiType): string {
   }[apiType]
 }
 
+function providerPlaceholder(apiType: ApiType): string {
+  return {
+    openai: 'https://api.openai.com/v1',
+    anthropic: 'https://api.anthropic.com',
+    gemini: 'https://generativelanguage.googleapis.com/v1beta',
+  }[apiType]
+}
+
 function toggleExpanded(alias: string) {
   if (expandedAlias.value === alias) {
     expandedAlias.value = ''
@@ -439,7 +447,7 @@ onMounted(loadProviders)
             <template v-if="isEditing(provider.alias)">
               <NInput
                 v-model:value="editDrafts[provider.alias][apiType]"
-                :placeholder="`${providerLabel(apiType)} Base URL`"
+                :placeholder="providerPlaceholder(apiType)"
               />
             </template>
             <template v-else>
@@ -539,7 +547,7 @@ onMounted(loadProviders)
 
             <label class="field-label">
               <span>Gemini Base URL</span>
-              <NInput v-model:value="addForm.gemini" placeholder="https://generativelanguage.googleapis.com" />
+              <NInput v-model:value="addForm.gemini" placeholder="https://generativelanguage.googleapis.com/v1beta" />
             </label>
 
             <label class="field-label">

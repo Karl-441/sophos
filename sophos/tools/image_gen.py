@@ -16,7 +16,7 @@ from uuid import uuid4
 import aiohttp
 
 from sophos import observability
-from sophos.llm.provider_manager import resolve_base_url
+from sophos.llm.provider_manager import normalize_gemini_base_url, resolve_base_url
 from sophos.messaging import MessageService
 from sophos.platform import Capability, SendMessageRequest
 from sophos.tools.base import Tool
@@ -539,7 +539,8 @@ class ImageGenerationTool(Tool):
         *,
         provider_alias: str = "",
     ) -> tuple[str | None, str | None]:
-        url = f"{base_url.rstrip('/')}/models/{model}:generateImages?key={api_key}"
+        gemini_base = normalize_gemini_base_url(base_url)
+        url = f"{gemini_base}/models/{model}:generateImages"
         config: dict[str, Any] = {"numberOfImages": 1}
         if size and size != "auto":
             config["size"] = size
@@ -551,8 +552,8 @@ class ImageGenerationTool(Tool):
             "prompt": prompt,
             "config": config,
         }
-        headers = {"Content-Type": "application/json"}
-        logger.debug("generate_image: POST %s (model=%s)", url.split("?")[0], model)
+        headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
+        logger.debug("generate_image: POST %s (model=%s)", url, model)
         async with (
             observability.model_call(slot="image", provider=provider_alias, model=model, api_type="gemini") as call,
             aiohttp.ClientSession() as session,

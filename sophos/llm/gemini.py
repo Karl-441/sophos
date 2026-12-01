@@ -35,6 +35,14 @@ _MAX_REQUEST_ATTEMPTS = 3
 _INITIAL_RETRY_DELAY_SECONDS = 1.0
 _MAX_RETRY_DELAY_SECONDS = 30.0
 _RETRYABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
+_GEMINI_VERSION_SUFFIX_RE = re.compile(r"/v\d+(?:(?:alpha|beta)\d*)?$")
+
+
+def _normalize_gemini_root(base_url: str) -> str:
+    stripped = base_url.strip().rstrip("/")
+    if not stripped or _GEMINI_VERSION_SUFFIX_RE.search(stripped):
+        return stripped
+    return f"{stripped}/v1beta"
 
 
 class GeminiToolCallFormatError(ValueError):
@@ -145,7 +153,7 @@ class GeminiProvider(LLMProvider):
         stream: bool = True,
         extra_body: dict[str, Any] | None = None,
     ) -> None:
-        self._root = base_url.rstrip("/")
+        self._root = _normalize_gemini_root(base_url)
         self._api_key = api_key
         self._model = model
         self._default_temperature = default_temperature
@@ -493,7 +501,7 @@ class GeminiProvider(LLMProvider):
         on_first_token: FirstTokenCallback,
     ) -> ChatResponse:
         if self._stream:
-            url = f"{self._root}/v1beta/models/{self._model}:streamGenerateContent?alt=sse"
+            url = f"{self._root}/models/{self._model}:streamGenerateContent?alt=sse"
             logger.debug(
                 "Gemini request (stream): model=%s, messages=%d, tools=%s",
                 self._model,
@@ -514,7 +522,7 @@ class GeminiProvider(LLMProvider):
                     )
                 return await self._consume_stream(resp, on_first_token=on_first_token)
         else:
-            url = f"{self._root}/v1beta/models/{self._model}:generateContent"
+            url = f"{self._root}/models/{self._model}:generateContent"
             logger.debug(
                 "Gemini request: model=%s, messages=%d, tools=%s",
                 self._model,

@@ -1,10 +1,15 @@
 import json
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from sophos.llm.openai_compat import OpenAICompatProvider
 from sophos.llm.provider import normalize_provider_policy
-from sophos.llm.provider_manager import ProviderManager
+from sophos.llm.provider_manager import (
+    ProviderManager,
+    _normalize_base_urls,
+    normalize_gemini_base_url,
+    resolve_base_url,
+)
 
 DEEPSEEK_POLICY = {
     "openai": {
@@ -86,6 +91,182 @@ class CollectorProviderTests(unittest.IsolatedAsyncioTestCase):
 
         persisted = json.loads(pool.execute.await_args.args[5])
         self.assertEqual(persisted, DEEPSEEK_POLICY)
+
+
+class BaseUrlNormalizationTests(unittest.TestCase):
+    def test_gemini_base_url_normalizes_to_v1beta_unless_versioned(self) -> None:
+        self.assertEqual(
+            normalize_gemini_base_url("https://generativelanguage.googleapis.com"),
+            "https://generativelanguage.googleapis.com/v1beta",
+        )
+        self.assertEqual(
+            normalize_gemini_base_url("https://generativelanguage.googleapis.com/v1beta/"),
+            "https://generativelanguage.googleapis.com/v1beta",
+        )
+        self.assertEqual(
+            normalize_gemini_base_url("https://generativelanguage.googleapis.com/v1"),
+            "https://generativelanguage.googleapis.com/v1",
+        )
+
+    def test_resolve_base_url_derives_standard_endpoints_per_type(self) -> None:
+        urls = _normalize_base_urls(
+            {
+                "openai": "https://gateway.example/v1/",
+                "gemini": "https://generativelanguage.googleapis.com/",
+                "anthropic": "https://api.anthropic.com/v1/",
+            }
+        )
+        self.assertEqual(urls["openai"], "https://gateway.example/v1")
+        self.assertEqual(urls["gemini"], "https://generativelanguage.googleapis.com/v1beta")
+        self.assertEqual(urls["anthropic"], "https://api.anthropic.com")
+
+        # Fallback derivation from openai URL when explicit gemini/anthropic URL is omitted
+        openai_only = {"openai": "https://generativelanguage.googleapis.com/v1beta/openai"}
+        self.assertEqual(
+            resolve_base_url(openai_only, "gemini"),
+            "https://generativelanguage.googleapis.com/v1beta",
+        )
+        self.assertEqual(
+            resolve_base_url({"openai": "https://proxy.example/v1"}, "gemini"),
+            "https://proxy.example/v1beta",
+        )
+        self.assertEqual(
+            resolve_base_url({"openai": "https://proxy.example/v1"}, "anthropic"),
+            "https://proxy.example",
+        )
+
+
+class FetchModelsParallelTests(unittest.IsolatedAsyncioTestCase):
+    class _FakeResp:
+        def __init__(self, status: int, data: object = None, body: str = "") -> None:
+            self.status = status
+            self._data = data
+            self._body = body
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def json(self, content_type=None):
+            return self._data
+
+        async def text(self) -> str:
+            return self._body
+
+    class _FakeSession:
+        def __init__(self, routes: dict[str, "FetchModelsParallelTests._FakeResp"]) -> None:
+            self.routes = routes
+            self.calls: list[tuple[str, dict[str, str]]] = []
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        def get(self, url: str, *, headers: dict[str, str], timeout=None):
+            self.calls.append((url, headers))
+            return self.routes[url]
+
+    async def test_fetches_all_three_formats_concurrently_and_deduplicates(self) -> None:
+        pool = AsyncMock()
+        pool.fetchrow.return_value = {
+            "base_urls": {
+                "openai": "https://gw.example/v1",
+                "anthropic": "https://gw.example/claude",
+                "gemini": "https://gw.example/gemini",
+            },
+            "api_key": "secret",
+        }
+        session = self._FakeSession(
+            {
+                "https://gw.example/v1/models": self._FakeResp(
+                    200, {"data": [{"id": "gpt-5"}, {"id": "shared-model"}]}
+                ),
+                "https://gw.example/claude/v1/models?limit=1000": self._FakeResp(
+                    200, {"data": [{"id": "claude-sonnet-5-5"}, {"id": "shared-model"}]}
+                ),
+                "https://gw.example/gemini/v1beta/models?pageSize=1000": self._FakeResp(
+                    200,
+                    {"models": [{"name": "models/gemini-4-carbon"}, {"name": "models/shared-model"}]},
+                ),
+            }
+        )
+        manager = ProviderManager(pool)
+        with patch("sophos.llm.provider_manager.aiohttp.ClientSession", return_value=session):
+            models = await manager.fetch_models("gw")
+
+        self.assertEqual(
+            models,
+            ["claude-sonnet-5-5", "gemini-4-carbon", "gpt-5", "shared-model"],
+        )
+        headers_by_url = dict(session.calls)
+        self.assertEqual(headers_by_url["https://gw.example/v1/models"]["Authorization"], "Bearer secret")
+        self.assertEqual(
+            headers_by_url["https://gw.example/claude/v1/models?limit=1000"]["x-api-key"], "secret"
+        )
+        self.assertIn(
+            "anthropic-version",
+            headers_by_url["https://gw.example/claude/v1/models?limit=1000"],
+        )
+        self.assertEqual(
+            headers_by_url["https://gw.example/gemini/v1beta/models?pageSize=1000"]["x-goog-api-key"],
+            "secret",
+        )
+        persisted = json.loads(pool.execute.await_args.args[1])
+        self.assertEqual(persisted, models)
+
+    async def test_partial_failure_still_persists_successful_endpoints(self) -> None:
+        pool = AsyncMock()
+        pool.fetchrow.return_value = {
+            "base_urls": {
+                "openai": "https://api.deepseek.com",
+                "anthropic": "https://api.deepseek.com/anthropic",
+            },
+            "api_key": "k",
+        }
+        session = self._FakeSession(
+            {
+                "https://api.deepseek.com/models": self._FakeResp(
+                    200, {"data": [{"id": "deepseek-chat"}]}
+                ),
+                "https://api.deepseek.com/anthropic/v1/models?limit=1000": self._FakeResp(
+                    404, body="Not Found"
+                ),
+            }
+        )
+        manager = ProviderManager(pool)
+        with patch("sophos.llm.provider_manager.aiohttp.ClientSession", return_value=session):
+            models = await manager.fetch_models("Deepseek")
+
+        self.assertEqual(models, ["deepseek-chat"])
+        pool.execute.assert_awaited_once()
+
+    async def test_all_failed_returns_combined_error_without_overwriting_db(self) -> None:
+        pool = AsyncMock()
+        pool.fetchrow.return_value = {
+            "base_urls": {
+                "openai": "https://gw.example/v1",
+                "gemini": "https://gw.example/gemini/v1beta",
+            },
+            "api_key": "bad",
+        }
+        session = self._FakeSession(
+            {
+                "https://gw.example/v1/models": self._FakeResp(401, body="unauthorized"),
+                "https://gw.example/gemini/v1beta/models?pageSize=1000": self._FakeResp(403, body="forbidden"),
+            }
+        )
+        manager = ProviderManager(pool)
+        with patch("sophos.llm.provider_manager.aiohttp.ClientSession", return_value=session):
+            result = await manager.fetch_models("gw")
+
+        self.assertIsInstance(result, str)
+        self.assertIn("openai: (401)", result)
+        self.assertIn("gemini: (403)", result)
+        pool.execute.assert_not_awaited()
 
 
 if __name__ == "__main__":
