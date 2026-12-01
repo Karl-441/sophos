@@ -337,6 +337,46 @@ class ProviderStreamingPolicyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(contents[1]["parts"], [{"text": "a1"}, {"text": "a2"}])
         self.assertEqual(contents[2]["parts"], [{"text": "<runtime_context>tail</runtime_context>"}])
 
+    def test_gemini_keeps_user_text_separate_from_function_response_turn(self) -> None:
+        provider = GeminiProvider(
+            base_url="https://aiplatform.googleapis.com/v1/publishers/google",
+            api_key="test",
+            model="model",
+        )
+        _, contents = provider._convert_messages(
+            [
+                {"role": "user", "content": "hi"},
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": "call-1",
+                            "type": "function",
+                            "function": {"name": "lookup", "arguments": '{"q":"a"}'},
+                            "thought_signature": "sig-1",
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call-1",
+                    "name": "lookup",
+                    "content": '{"ok":true}',
+                },
+                {"role": "user", "content": "[新消息] 1"},
+                {"role": "user", "content": "[新消息] 2"},
+            ]
+        )
+        self.assertEqual([c["role"] for c in contents], ["user", "model", "user", "user"])
+        self.assertEqual(
+            contents[2]["parts"],
+            [{"functionResponse": {"name": "lookup", "response": {"ok": True}}}],
+        )
+        self.assertEqual(
+            contents[3]["parts"],
+            [{"text": "[新消息] 1"}, {"text": "[新消息] 2"}],
+        )
+
     def test_gemini_uses_validated_or_any_function_calling(self) -> None:
         provider = GeminiProvider(
             base_url="https://generativelanguage.googleapis.com",

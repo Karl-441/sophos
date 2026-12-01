@@ -215,7 +215,11 @@ class GeminiProvider(LLMProvider):
 
             if role == "user":
                 user_parts = cls._convert_user_parts(msg.get("content", ""))
-                if contents and contents[-1]["role"] == "user":
+                if (
+                    contents
+                    and contents[-1]["role"] == "user"
+                    and not any("functionResponse" in p for p in contents[-1]["parts"])
+                ):
                     contents[-1]["parts"].extend(user_parts)
                 else:
                     contents.append({"role": "user", "parts": user_parts})
