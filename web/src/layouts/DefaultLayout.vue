@@ -65,7 +65,7 @@ const activeMenu = computed(() => (route.name as string) ?? 'dashboard')
 const menuOptions = [
   { label: '仪表盘', key: 'dashboard', icon: renderIcon(Gauge) },
   { label: '日志', key: 'logs', icon: renderIcon(ScrollText) },
-  { label: '模型服务商', key: 'providers', icon: renderIcon(Orbit) },
+  { label: '服务商', key: 'providers', icon: renderIcon(Orbit) },
   { label: '工作流', key: 'workflow', icon: renderIcon(Workflow) },
   { label: 'Prompt', key: 'prompts', icon: renderIcon(FileText) },
   { label: '工具管理', key: 'tools', icon: renderIcon(Wrench) },

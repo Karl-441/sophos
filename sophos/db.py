@@ -54,7 +54,7 @@ def get_pool() -> asyncpg.Pool:
 
 # ── Schema DDL ──────────────────────────────────────────────
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 _CREATE_SCHEMA_META_TABLE = """\
 CREATE TABLE schema_meta (
@@ -204,6 +204,22 @@ CREATE TABLE IF NOT EXISTS llm_providers (
     stream          BOOLEAN         DEFAULT true,
     request_policy  JSONB           NOT NULL DEFAULT '{}'::jsonb,
     created_at      TIMESTAMPTZ     DEFAULT now()
+);
+"""
+
+_CREATE_SEARCH_PROVIDERS_TABLE = """\
+CREATE TABLE search_providers (
+    id              SERIAL          PRIMARY KEY,
+    alias           TEXT            UNIQUE NOT NULL,
+    kind            TEXT            NOT NULL,
+    created_at      TIMESTAMPTZ     NOT NULL DEFAULT now()
+);
+CREATE TABLE search_provider_keys (
+    id              SERIAL          PRIMARY KEY,
+    provider_id     INTEGER         NOT NULL REFERENCES search_providers(id) ON DELETE CASCADE,
+    api_key         TEXT            NOT NULL,
+    created_at      TIMESTAMPTZ     NOT NULL DEFAULT now(),
+    UNIQUE (provider_id, api_key)
 );
 """
 
@@ -422,6 +438,7 @@ CREATE TABLE tool_usage (
     run_id              TEXT,
     tool                TEXT NOT NULL,
     provider            TEXT NOT NULL,
+    key_id              INTEGER REFERENCES search_provider_keys(id) ON DELETE SET NULL,
     credits             DOUBLE PRECISION CHECK (credits >= 0 AND credits < 'Infinity'::float8),
     duration_ms         INTEGER NOT NULL,
     success             BOOLEAN NOT NULL,
@@ -601,6 +618,7 @@ async def _init_schema(pool: asyncpg.Pool) -> None:
                 _CREATE_ATTACHMENTS_TABLE,
                 _CREATE_LLM_PROVIDERS_TABLE,
                 _CREATE_LLM_ACTIVE_TABLE,
+                _CREATE_SEARCH_PROVIDERS_TABLE,
                 _CREATE_IMAGE_CACHE_TABLE,
                 _CREATE_TRIGGER_CONFIG_TABLE,
                 _SEED_TRIGGER_CONFIG,

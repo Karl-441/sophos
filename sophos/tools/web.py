@@ -1,50 +1,25 @@
-"""联网工具 — Tavily 搜索/提取 + 图片查看。"""
+"""联网工具：搜索 / 网页提取（按工具管理中选择的服务商）+ 图片查看。"""
 
 import logging
-import math
 from typing import Any
 
 import aiohttp
 
-from sophos import observability, runtime_config
+from sophos import observability, runtime_config, search_providers
 from sophos.tools.base import Tool
 
 logger = logging.getLogger(__name__)
 
-_TAVILY_SEARCH_URL = "https://api.tavily.com/search"
-_TAVILY_EXTRACT_URL = "https://api.tavily.com/extract"
 _IMAGE_MAX_BYTES = 10 * 1024 * 1024  # 10 MB
 
 
-async def _tavily_request(tool: str, url: str, payload: dict, context: dict) -> dict:
+def _scope(context: dict):
     values = {"conversation_id": context["conversation_id"]} if "conversation_id" in context else {}
-    with observability.scope(**values):
-        async with observability.tool_call(tool, provider="tavily") as call:
-            async with (
-                aiohttp.ClientSession() as session,
-                session.post(
-                    url, json={**payload, "include_usage": True}, timeout=aiohttp.ClientTimeout(total=30),
-                ) as resp,
-            ):
-                if resp.status != 200:
-                    call.error = f"HTTP {resp.status}"
-                    return {"error": f"Tavily {tool} failed ({resp.status})"}
-                data = await resp.json()
-            credit_usage = (data.get("usage") or {}).get("credits")
-            if (
-                isinstance(credit_usage, (int, float)) and not isinstance(credit_usage, bool)
-                and math.isfinite(credit_usage) and credit_usage >= 0
-            ):
-                call.credits = float(credit_usage)
-            if data.get("failed_results"):
-                call.error = f"{len(data['failed_results'])} 个页面提取失败"
-            if data.get("error"):
-                call.error = "Tavily 返回错误"
-            return data
+    return observability.scope(**values)
 
 
 class WebSearchTool(Tool):
-    """Tavily 联网搜索。"""
+    """联网搜索。"""
 
     @property
     def group(self) -> str:
@@ -57,8 +32,8 @@ class WebSearchTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "联网搜索。返回搜索结果列表和可选的 AI 摘要。"
-            "search_depth 可选 basic（快速）或 advanced（更详细，消耗更多额度）。"
+            "联网搜索。返回搜索结果列表，部分服务商附带摘要。"
+            "search_depth 可选 basic（快速）或 advanced（更详细，仅部分服务商支持，消耗更多额度）。"
         )
 
     @property
@@ -77,31 +52,19 @@ class WebSearchTool(Tool):
         }
 
     async def execute(self, params: dict[str, Any], context: dict[str, Any]) -> Any:
-        api_key = runtime_config.get("tavily_api_key")
-        if not api_key:
-            return {"error": "tavily_api_key 未配置"}
-        payload = {
-            "api_key": api_key,
-            "query": params["query"],
-            "search_depth": params.get("search_depth", "basic"),
-            "max_results": runtime_config.get("tavily_max_results"),
-            "include_answer": runtime_config.get("tavily_include_answer"),
-        }
-        data = await _tavily_request(self.name, _TAVILY_SEARCH_URL, payload, context)
-        if data.get("error"):
-            return {"error": data["error"]}
-        results = [
-            {"title": r.get("title", ""), "url": r.get("url", ""), "content": r.get("content", "")}
-            for r in data.get("results", [])
-        ]
-        out: dict[str, Any] = {"results": results}
-        if data.get("answer"):
-            out["answer"] = data["answer"]
-        return out
+        provider = search_providers.resolve(self.name)
+        if provider is None:
+            return {"error": "未配置可用的搜索服务商"}
+        with _scope(context):
+            return await search_providers.search(
+                self.name, provider, params["query"],
+                max_results=runtime_config.get("web_search_max_results"),
+                depth=params.get("search_depth", "basic"),
+            )
 
 
 class WebFetchTool(Tool):
-    """Tavily 网页内容提取。"""
+    """网页内容提取。"""
 
     @property
     def group(self) -> str:
@@ -130,20 +93,11 @@ class WebFetchTool(Tool):
         }
 
     async def execute(self, params: dict[str, Any], context: dict[str, Any]) -> Any:
-        api_key = runtime_config.get("tavily_api_key")
-        if not api_key:
-            return {"error": "tavily_api_key 未配置"}
-        urls = params["urls"][:5]
-        payload = {"api_key": api_key, "urls": urls}
-        data = await _tavily_request(self.name, _TAVILY_EXTRACT_URL, payload, context)
-        if data.get("error"):
-            return {"error": data["error"]}
-        results = [{"url": r.get("url", ""), "content": r.get("raw_content", "")} for r in data.get("results", [])]
-        failed = data.get("failed_results", [])
-        out: dict[str, Any] = {"results": results}
-        if failed:
-            out["failed"] = [{"url": f.get("url", ""), "error": f.get("error", "")} for f in failed]
-        return out
+        provider = search_providers.resolve(self.name)
+        if provider is None:
+            return {"error": "未配置可用的网页提取服务商"}
+        with _scope(context):
+            return await search_providers.fetch(self.name, provider, params["urls"][:5])
 
 
 class ViewImageTool(Tool):

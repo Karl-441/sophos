@@ -7,7 +7,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from sophos import observability
+from sophos import observability, search_providers
 from sophos.llm.embedding import EmbeddingProvider
 from sophos.llm.tool_loop import run_tool_loop
 from sophos.tools.image_gen import ImageGenerationTool
@@ -20,12 +20,12 @@ class ResourceUsageTests(unittest.IsolatedAsyncioTestCase):
         self.requests = []
 
         async def handle(request):
-            self.requests.append((request.path, await request.json()))
+            self.requests.append((request.path, await request.json() if request.can_read_body else dict(request.query)))
             status, body = self.responses.pop(0)
             return web.json_response(body, status=status)
 
         app = web.Application()
-        app.router.add_post('/{path:.*}', handle)
+        app.router.add_route('*', '/{path:.*}', handle)
         self.server = TestServer(app)
         await self.server.start_server()
         self.base = str(self.server.make_url('')).rstrip('/')
@@ -170,48 +170,99 @@ class ResourceUsageTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(finished.wait(), timeout=2)
         self.assertEqual(captured, [('image-provider', 42, 'run', None)])
 
-    def tavily_config(self, key):
-        return {'tavily_api_key': 'secret', 'tavily_max_results': 5, 'tavily_include_answer': True}.get(key)
+    def use_provider(self, kind='tavily', keys=('secret',)):
+        keys = [search_providers.Key(i + 1, k) for i, k in enumerate(keys)]
+        provider = search_providers.Provider(1, 'my-' + kind, kind, keys)
+        self.enterContext(patch.dict(search_providers._providers, {provider.alias: provider}, clear=True))
+        self.enterContext(patch.dict(search_providers._selections, {}, clear=True))
+        self.enterContext(patch.dict(search_providers.ENDPOINTS, {k: self.base for k in search_providers.ENDPOINTS}))
+        return provider
 
     async def test_tavily_search_is_a_request_not_tokens(self):
+        self.use_provider()
         self.responses = [(200, {'results': [], 'usage': {'credits': 2}})]
-        with patch('sophos.tools.web._TAVILY_SEARCH_URL', self.base + '/search'), \
-             patch('sophos.tools.web.runtime_config.get', side_effect=self.tavily_config), \
-             observability.scope(run_id='search-run'):
+        with observability.scope(run_id='search-run'):
             output = await WebSearchTool().execute({'query': 'q'}, {'conversation_id': 42})
             self.assertEqual(output, {'results': []})
         self.assertTrue(self.requests[0][1]['include_usage'])
+        self.assertNotIn('api_key', self.requests[0][1])
         call = self.calls('tool_usage')[0]
-        self.assertEqual(call[1:6], (42, 'search-run', 'web_search', 'tavily', 2.))
+        self.assertEqual(call[1:6], (42, 'search-run', 'web_search', 'my-tavily', 2.))
+        self.assertEqual(call[10], 1)
         self.assertTrue(call[7])
         self.assertEqual(self.calls('llm_usage'), [])
 
     async def test_extract_multiple_urls_is_one_request_and_partial_failure_is_visible(self):
+        self.use_provider()
         self.responses = [(200, {
             'results': [{'url': 'a', 'raw_content': 'text'}], 'failed_results': [{'url': 'b', 'error': 'failed'}],
             'usage': {'credits': 0.2},
         })]
-        with patch('sophos.tools.web._TAVILY_EXTRACT_URL', self.base + '/extract'), \
-             patch('sophos.tools.web.runtime_config.get', side_effect=self.tavily_config):
-            output = await WebFetchTool().execute({'urls': ['a', 'b']}, {'conversation_id': 42})
+        output = await WebFetchTool().execute({'urls': ['a', 'b']}, {'conversation_id': 42})
         self.assertIn('failed', output)
         calls = self.calls('tool_usage')
         self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0][3:6], ('web_fetch', 'tavily', .2))
+        self.assertEqual(calls[0][3:6], ('web_fetch', 'my-tavily', .2))
         self.assertFalse(calls[0][7])
         self.assertEqual(len(self.calls('runtime_errors')), 1)
 
     async def test_tavily_unknown_zero_and_failed_requests(self):
-        self.responses = [(200, {'results': []}), (200, {'results': [], 'usage': {'credits': 0}}), (429, {})]
-        with patch('sophos.tools.web._TAVILY_SEARCH_URL', self.base + '/search'), \
-             patch('sophos.tools.web.runtime_config.get', side_effect=self.tavily_config):
-            for _ in range(3):
-                await WebSearchTool().execute({'query': 'q'}, {})
+        self.use_provider()
+        self.responses = [(200, {'results': []}), (200, {'results': [], 'usage': {'credits': 0}}), (400, {})]
+        for _ in range(3):
+            await WebSearchTool().execute({'query': 'q'}, {})
         calls = self.calls('tool_usage')
         self.assertIsNone(calls[0][5])
         self.assertEqual(calls[1][5], 0.)
         self.assertFalse(calls[2][7])
-        self.assertEqual(calls[2][8], 'HTTP 429')
+        self.assertEqual(calls[2][8], 'HTTP 400')
+
+    async def test_keys_are_balanced_when_all_healthy(self):
+        self.use_provider(keys=('k1', 'k2'))
+        self.responses = [(200, {'results': []})] * 4
+        for _ in range(4):
+            await WebSearchTool().execute({'query': 'q'}, {})
+        self.assertEqual([c[10] for c in self.calls('tool_usage')], [1, 2, 1, 2])
+
+    async def test_failed_key_falls_back_and_cools_down(self):
+        provider = self.use_provider(keys=('k1', 'k2'))
+        self.responses = [(429, {}), (200, {'results': [{'title': 't', 'url': 'u', 'content': 'c'}]}),
+                          (200, {'results': []}), (200, {'results': []})]
+        output = await WebSearchTool().execute({'query': 'q'}, {})
+        self.assertEqual(len(output['results']), 1)
+        await WebSearchTool().execute({'query': 'q'}, {})
+        await WebSearchTool().execute({'query': 'q'}, {})
+        calls = self.calls('tool_usage')
+        self.assertEqual([(c[10], c[7]) for c in calls], [(1, False), (2, True), (2, True), (2, True)])
+        self.assertEqual(provider.keys[0].last_error, 'HTTP 429')
+
+    async def test_all_keys_failing_reports_error_without_leaking_key(self):
+        self.use_provider(kind='exa', keys=('secret-1', 'secret-2'))
+        self.responses = [(500, {}), (401, {})]
+        output = await WebSearchTool().execute({'query': 'q'}, {})
+        self.assertIn('error', output)
+        self.assertNotIn('secret', str(output) + str(self.calls('tool_usage')) + str(self.calls('runtime_errors')))
+        self.assertEqual(len(self.calls('tool_usage')), 2)
+
+    async def test_quota_exhausted_key_is_transparent_to_caller(self):
+        provider = self.use_provider(keys=('k1', 'k2'))
+        self.responses = [(432, {}), (200, {'results': []}), (200, {'results': []})]
+        for _ in range(2):
+            self.assertEqual(await WebSearchTool().execute({'query': 'q'}, {}), {'results': []})
+        self.assertEqual([c[10] for c in self.calls('tool_usage')], [1, 2, 2])
+        self.assertGreater(provider.keys[0].cooldown_until, 0)
+
+    async def test_non_retryable_error_does_not_try_other_keys(self):
+        self.use_provider(keys=('k1', 'k2'))
+        self.responses = [(400, {})]
+        await WebSearchTool().execute({'query': 'q'}, {})
+        self.assertEqual(len(self.calls('tool_usage')), 1)
+
+    async def test_search_only_provider_is_not_used_for_fetch(self):
+        self.use_provider(kind='brave')
+        output = await WebFetchTool().execute({'urls': ['a']}, {})
+        self.assertIn('error', output)
+        self.assertEqual(self.requests, [])
 
     async def test_old_tool_loop_retries_and_fallback_are_all_counted(self):
         provider = SimpleNamespace(

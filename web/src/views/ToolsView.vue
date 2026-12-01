@@ -45,6 +45,13 @@ interface ToolInfo {
   can_disable: boolean
   parameters: Record<string, any>
   custom_config?: CustomConfig
+  search_provider?: SearchProviderConfig
+}
+
+interface SearchProviderConfig {
+  selected: string | null
+  effective: string | null
+  options: { alias: string; kind: string; keys: number }[]
 }
 
 interface ToolGroup {
@@ -115,6 +122,25 @@ const modelOptions = computed(() => {
   }
   return options
 })
+
+function searchOptions(tool: ToolInfo) {
+  return [
+    { label: '自动（第一个可用）', value: '' },
+    ...(tool.search_provider?.options ?? []).map(o => ({
+      label: `${o.alias} · ${o.keys} 个 Key`, value: o.alias, disabled: o.keys === 0,
+    })),
+  ]
+}
+
+async function saveSearchProvider(tool: ToolInfo, alias: string) {
+  try {
+    await api.put(`/tools/${encodeURIComponent(tool.name)}/search-provider`, { provider_alias: alias || null })
+    message.success('服务商已更新')
+    await loadTools()
+  } catch (error: any) {
+    message.error(error?.response?.data?.reason ?? '更新服务商失败')
+  }
+}
 
 function imageBinding(tool: ToolInfo): string {
   const cfg = tool.custom_config
@@ -288,6 +314,14 @@ onMounted(loadTools)
                     未绑定模型
                   </NTag>
                   <NTag
+                    v-if="tool.search_provider"
+                    size="tiny"
+                    :bordered="false"
+                    :type="tool.search_provider.effective ? 'success' : 'default'"
+                  >
+                    {{ tool.search_provider.effective ?? '无可用服务商' }}
+                  </NTag>
+                  <NTag
                     v-if="tool.has_custom_description"
                     size="tiny"
                     :bordered="false"
@@ -421,6 +455,20 @@ onMounted(loadTools)
                     </NButton>
                   </div>
                 </template>
+              </div>
+
+              <div v-if="tool.search_provider" class="panel-section">
+                <div class="section-header">
+                  <span>服务商</span>
+                </div>
+                <NSelect
+                  :value="tool.search_provider.selected ?? ''"
+                  :options="searchOptions(tool)"
+                  @update:value="(v: string) => saveSearchProvider(tool, v)"
+                />
+                <p v-if="!tool.search_provider.options.length" class="config-tip">
+                  还没有支持该工具的服务商，请在「服务商 · 联网搜索」中添加。
+                </p>
               </div>
 
               <!-- 工具描述编辑（通用） -->

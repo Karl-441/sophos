@@ -5,6 +5,7 @@ import json
 import asyncpg
 from aiohttp import web
 
+from sophos import search_providers
 from sophos.tools.image_gen import (
     _DEFAULT_DESCRIPTION,
     _DEFAULT_REQUEST_TIMEOUT,
@@ -86,6 +87,18 @@ async def list_tools(request: web.Request) -> web.Response:
             }
         else:
             info["enabled"] = info["is_builtin"]
+        if info["name"] in search_providers.TOOL_CAPABILITY:
+            effective = search_providers.resolve(info["name"])
+            info["search_provider"] = {
+                "selected": search_providers.selection(info["name"]),
+                "effective": effective.alias if effective else None,
+                "options": [
+                    {"alias": p["alias"], "kind": p["kind"], "keys": len(p["keys"])}
+                    for p in await search_providers.list_providers()
+                    if search_providers.TOOL_CAPABILITY[info["name"]]
+                    in search_providers.KINDS[p["kind"]].capabilities
+                ],
+            }
 
     groups: dict[str, list[dict]] = {}
     for info in tools_info:
@@ -274,3 +287,36 @@ async def update_image_generation_config(request: web.Request) -> web.Response:
     )
 
     return web.json_response({"message": "图像生成工具配置已更新"})
+
+
+@routes.put("/api/tools/{name}/search-provider")
+async def set_tool_search_provider(request: web.Request) -> web.Response:
+    """选择联网工具使用的搜索服务商；provider_alias 为空表示自动选择。"""
+    pool: asyncpg.Pool = request.app["pool"]
+    registry: ToolRegistry = request.app.get("tool_registry")  # type: ignore[assignment]
+    tool_name = request.match_info["name"]
+    payload = await request.json()
+    alias = payload.get("provider_alias") or None
+    try:
+        search_providers.validate_selection(tool_name, alias)
+    except (LookupError, ValueError) as exc:
+        raise web.HTTPBadRequest(reason=str(exc)) from exc
+    tool = registry.get(tool_name) if registry is not None else None
+    if tool is None:
+        raise web.HTTPBadRequest(reason=f"工具 '{tool_name}' 不存在")
+
+    await pool.execute(
+        """
+        INSERT INTO custom_tools (
+            name, display_name, description, category, conversation_kinds, tool_type, provider_alias, enabled
+        )
+        VALUES ($1, $1, $2, $3, '[]'::jsonb, 'builtin_override', $4, true)
+        ON CONFLICT (name) DO UPDATE SET provider_alias = $4, updated_at = now()
+        """,
+        tool_name,
+        tool.description,
+        tool.category,
+        alias,
+    )
+    await search_providers.reload()
+    return web.json_response({"message": f"工具 '{tool_name}' 的搜索服务商已更新"})

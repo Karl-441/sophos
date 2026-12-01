@@ -185,7 +185,7 @@ class ToolCall:
 
 
 @asynccontextmanager
-async def tool_call(tool: str, *, provider: str):
+async def tool_call(tool: str, *, provider: str, key_id: int | None = None):
     started = datetime.now(UTC)
     clock = time.monotonic()
     ctx = _context.get()
@@ -208,10 +208,10 @@ async def tool_call(tool: str, *, provider: str):
         await _write(
             "execute",
             """INSERT INTO tool_usage
-               (conversation_id,run_id,tool,provider,credits,duration_ms,success,error,created_at)
-               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)""",
+               (conversation_id,run_id,tool,provider,credits,duration_ms,success,error,created_at,key_id)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)""",
             ctx.conversation_id, ctx.run_id, tool, provider, call.credits,
-            round((time.monotonic() - clock) * 1000), success, call.error, started,
+            round((time.monotonic() - clock) * 1000), success, call.error, started, key_id,
         )
 
 

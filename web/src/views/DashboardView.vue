@@ -90,10 +90,10 @@ const slotLabels: Record<string, string> = { actor: '对话回复', trigger: '�
 const slotColors: Record<string, string> = { actor: '#8875e8', trigger: '#73a4dc', collector: '#65b8a0', vision: '#d6ad6e', image: '#ce87b4', embedding: '#6ca8a6' }
 const slots = computed(() => (data.value?.slots ?? []).map((s, i) => ({ ...s, name: s.slot, label: slotLabels[s.slot] ?? s.slot, share: totals.value.tokens ? s.tokens / totals.value.tokens * 100 : 0, color: slotColors[s.slot] ?? palette[i % palette.length] })))
 const toolLabels: Record<string, string> = { web_search: '搜索', web_fetch: '网页提取' }
-const tavily = computed(() => ['web_search', 'web_fetch'].map(tool => {
-  const usage = data.value?.tools.find(t => t.provider === 'tavily' && t.tool === tool)
-  return { tool, label: toolLabels[tool], calls: usage?.calls ?? 0, failures: usage?.failures ?? 0, credits: usage?.credits ?? null, missing: usage?.missing_credits ?? 0 }
-}))
+const webTools = computed(() => (data.value?.tools ?? []).map(t => ({
+  key: `${t.provider}:${t.tool}`, provider: t.provider, label: toolLabels[t.tool] ?? t.tool,
+  calls: t.calls, failures: t.failures, credits: t.credits, missing: t.missing_credits,
+})))
 const metrics = computed(() => [
   { label: '收到消息', value: format(totals.value.messages), note: `${totals.value.active_conversations} 个活跃会话`, icon: MessageSquare, color: 'purple' },
   { label: 'Bot 发言', value: format(totals.value.replies), icon: Bot, color: 'blue' },
@@ -120,7 +120,7 @@ const bars = computed(() => {
   }))
 })
 const chartTicks = computed(() => range.value === 'today' ? ['00:00', '06:00', '12:00', '18:00', '23:00'] : [bars.value[0]?.label, bars.value[Math.floor(bars.value.length / 2)]?.label, bars.value.at(-1)?.label])
-const drawerTitle = computed(() => detail.value === 'trigger' ? 'Trigger 评估记录' : detail.value === 'errors' ? '最近异常' : detail.value === 'tools' ? 'Tavily 调用记录' : '模型用量明细')
+const drawerTitle = computed(() => detail.value === 'trigger' ? 'Trigger 评估记录' : detail.value === 'errors' ? '最近异常' : detail.value === 'tools' ? '联网搜索调用记录' : '模型用量明细')
 const sourceLabels: Record<string, string> = { simple: '简易触发', llm: 'LLM 评估', timeout: '等待超时触发' }
 const statusLabels: Record<string, string> = { pending: '等待执行', ignored: '不参与', waiting: '继续观察', responding: '正在回复', replied: '已发送', no_reply: '未发送', rate_limited: '被限流', locked: '会话锁占用', failed: '失败', coalesced: '合并至待执行触发', invalid: '结果格式无效', interrupted: '重启中断', reevaluated: '已重新评估', waiting_timeout: '等待超时' }
 </script>
@@ -193,9 +193,10 @@ const statusLabels: Record<string, string> = { pending: '等待执行', ignored:
         </div>
         <div class="usage-footnote">缓存命中 {{ compact(totals.cached_tokens) }}</div>
         <div class="tavily-usage">
-          <div class="resource-heading"><h3>Tavily</h3><button class="text-button" @click="detail = 'tools'">明细 <ArrowUpRight :size="14" /></button></div>
-          <div v-for="tool in tavily" :key="tool.tool" class="tool-usage-row">
-            <span>{{ tool.label }}</span>
+          <div class="resource-heading"><h3>联网搜索</h3><button class="text-button" @click="detail = 'tools'">明细 <ArrowUpRight :size="14" /></button></div>
+          <p v-if="!webTools.length" class="muted empty-copy">所选范围暂无联网调用</p>
+          <div v-for="tool in webTools" :key="tool.key" class="tool-usage-row">
+            <span>{{ tool.provider }} · {{ tool.label }}</span>
             <span class="tool-values"><span>{{ format(tool.calls) }} 次</span><span v-if="tool.failures" class="tool-failures">{{ tool.failures }} 失败</span><span v-if="tool.credits !== null">{{ tool.missing ? '≥ ' : '' }}{{ format(tool.credits) }} credits</span></span>
           </div>
         </div>
@@ -249,7 +250,7 @@ const statusLabels: Record<string, string> = { pending: '等待执行', ignored:
           <div v-for="model in data?.models" :key="`${model.provider}:${model.model}`" class="detail-card"><h3>{{ model.model }}</h3><p>{{ model.provider }} · {{ model.calls }} 次调用 · {{ model.failures }} 次失败</p><strong>{{ format(model.tokens) }} tokens</strong><p class="muted">输入 {{ format(model.input_tokens) }} / 输出 {{ format(model.output_tokens) }} · 缓存命中 {{ format(model.cached_tokens) }}</p><p v-if="model.missing_usage" class="muted">{{ model.missing_usage }} 次成功调用未返回用量</p></div>
         </template>
         <template v-if="detail === 'tools'">
-          <div v-for="tool in tavily" :key="tool.tool" class="detail-card"><h3>{{ tool.label }}</h3><p>{{ format(tool.calls) }} 次请求 · {{ format(tool.failures) }} 次失败</p><p v-if="tool.credits !== null">{{ tool.missing ? '≥ ' : '' }}{{ format(tool.credits) }} credits</p></div>
+          <div v-for="tool in webTools" :key="tool.key" class="detail-card"><h3>{{ tool.provider }} · {{ tool.label }}</h3><p>{{ format(tool.calls) }} 次请求 · {{ format(tool.failures) }} 次失败</p><p v-if="tool.credits !== null">{{ tool.missing ? '≥ ' : '' }}{{ format(tool.credits) }} credits</p></div>
         </template>
         <NAlert v-if="recordsError" type="error" :bordered="false">{{ recordsError }} <button class="text-button" @click="loadRecords(false)">重试</button></NAlert>
         <div v-for="record in records" :key="record.id" class="detail-card">

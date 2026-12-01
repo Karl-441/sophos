@@ -50,10 +50,8 @@ _DEFAULTS: dict[str, Any] = {
     "trigger_memory_min_score": 0.6,
     "trigger_bucket_capacity": 10,
     "trigger_bucket_refill": 6.0,
-    # Tavily 联网搜索
-    "tavily_api_key": "",
-    "tavily_max_results": 5,
-    "tavily_include_answer": True,
+    # 联网搜索（服务商与 Key 在 WebUI 服务商页管理）
+    "web_search_max_results": 5,
     # 数据清理
     "cleanup_messages_max_bytes": 2 * 1024 * 1024 * 1024,  # 2GB
     "cleanup_memories_max_bytes": 2 * 1024 * 1024 * 1024,  # 2GB

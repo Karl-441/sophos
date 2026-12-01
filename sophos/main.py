@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 import aiohttp
 from aiohttp import web
 
-from sophos import observability, permission, prompts, runtime_config
+from sophos import observability, permission, prompts, runtime_config, search_providers
 from sophos.adapter_router import AdapterRouter
 from sophos.api import create_app
 from sophos.cleanup import run_cleanup_loop
@@ -167,6 +167,7 @@ async def start() -> None:
     await runtime_config.init(pool)
     await prompts.init(pool)
     await permission.init(pool)
+    await search_providers.init(pool)
 
     # 初始化 LLM provider 管理器
     provider_mgr = ProviderManager(pool)
